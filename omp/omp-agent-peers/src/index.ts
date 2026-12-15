@@ -20,6 +20,25 @@ const DEFAULT_BIN = "D:/Projects/agent-peers/bin/agents"
 
 type Run = { code: number; stdout: string; stderr: string; killed?: boolean }
 
+/**
+ * The extension runs inside omp's own process, whose PATH need not match a
+ * shell's: on Windows `bash` is often only on the shell's PATH. Resolve it once
+ * instead of failing every tool call with ENOENT.
+ */
+function resolveBash(): string {
+	const fromEnv = process.env.AGENTS_BASH
+	if (fromEnv) return fromEnv
+	const candidates = [
+		"C:/Program Files/Git/bin/bash.exe",
+		"C:/Program Files/Git/usr/bin/bash.exe",
+		"C:/Windows/System32/bash.exe",
+	]
+	for (const candidate of candidates) {
+		if (existsSync(candidate)) return candidate
+	}
+	return "bash"
+}
+
 function resolveCli(): string {
 	const fromEnv = process.env.AGENTS_BIN
 	if (fromEnv) return fromEnv
@@ -32,9 +51,19 @@ function resolveCli(): string {
 export default function agentPeers(pi: ExtensionAPI) {
 	const z = pi.zod
 	const cli = resolveCli()
+	const bash = resolveBash()
 
 	async function run(args: string[], signal?: AbortSignal): Promise<Run> {
-		return (await pi.exec("bash", [cli, ...args], { signal })) as Run
+		try {
+			return (await pi.exec(bash, [cli, ...args], { signal })) as Run
+		} catch (error) {
+			const reason = error instanceof Error ? error.message : String(error)
+			return {
+				code: 127,
+				stdout: "",
+				stderr: `cannot run ${bash} ${cli} ${args.join(" ")}\n${reason}\nSet AGENTS_BASH (interpreter) or AGENTS_BIN (CLI) if either lives elsewhere.`,
+			}
+		}
 	}
 
 	function out(res: Run, fallback: string) {

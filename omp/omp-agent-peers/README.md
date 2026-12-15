@@ -44,6 +44,10 @@ omp -e ./omp/omp-agent-peers/src/index.ts
 数据（`peers.tsv`、`mail/`、`logs/`、`state/`）默认在 `D:/Projects/agent-peers`，
 可用 `AGENTS_ROOT` 改写。CLI 与协议见该仓库的 `AGENTS.md`。
 
+解释器同样按顺序解析：`AGENTS_BASH` → `C:/Program Files/Git/{bin,usr/bin}/bash.exe` →
+`C:/Windows/System32/bash.exe` → PATH 上的 `bash`。两条都解析失败时工具不抛栈，
+而是返回 `exit_code: 127` 和该设哪个变量。
+
 ## 边界（工具描述里也写了）
 
 - 只在 peer `idle` 时唤醒；`working` 排队，`waiting`（它在等人/弹窗）不注入。
