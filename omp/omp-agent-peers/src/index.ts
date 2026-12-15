@@ -91,10 +91,21 @@ export default function agentPeers(pi: ExtensionAPI) {
 		name: "peers_status",
 		label: "Peers: status",
 		description:
-			"One peer's live state: status, pane, pid, role, cwd, parent. A `waiting` peer is blocked on a user prompt — do not inject text into it.",
+			"One peer's live state: status, pane, pid, role, cwd, parent, and what it declared with doing/charter. A `waiting` peer is blocked on a user prompt — do not inject text into it.",
 		parameters: z.object({ peer: z.string() }),
 		async execute(_id, params, signal) {
 			return out(await run(["status", params.peer], signal), `no peer ${params.peer}`)
+		},
+	})
+
+	pi.registerTool({
+		name: "peers_find",
+		label: "Peers: find",
+		description:
+			"Find peers by words in their name, role, cwd, doing or charter — the way to pick whom to ask instead of guessing by name.",
+		parameters: z.object({ words: z.string() }),
+		async execute(_id, params, signal) {
+			return out(await run(["find", params.words], signal), "no peer matches")
 		},
 	})
 
