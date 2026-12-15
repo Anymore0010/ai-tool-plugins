@@ -156,6 +156,26 @@ export default function agentPeers(pi: ExtensionAPI) {
 	})
 
 	pi.registerTool({
+		name: "peers_steer",
+		label: "Peers: steer",
+		description:
+			"Queue a note for a busy peer and deliver it once that peer is idle (never injects into a running turn). Blocks until delivered, timeout (exit_code 124), the peer waits on the user (5), or it is gone (6).",
+		parameters: z.object({
+			peer: z.string(),
+			text: z.string(),
+			timeout: z.number().optional(),
+			from: z.string().optional(),
+		}),
+		async execute(_id, params, signal) {
+			const args = ["steer", params.peer]
+			if (params.timeout !== undefined) args.push("--timeout", String(params.timeout))
+			if (params.from) args.push("--as", params.from)
+			args.push("--", params.text)
+			return out(await run(args, signal), "steer produced no output")
+		},
+	})
+
+	pi.registerTool({
 		name: "peers_push",
 		label: "Peers: push",
 		description:

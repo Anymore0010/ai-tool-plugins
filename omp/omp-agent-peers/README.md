@@ -15,6 +15,7 @@ pane / git worktree 隔离，全部以原生工具形式暴露（不需要先读
 | `peers_status` | 单个 peer 的 status / pane / pid / cwd / parent |
 | `peers_send` | 写邮箱 + 唤醒；返回消息 id，供后续 `reply` 引用 |
 | `peers_ask` | 提问并**阻塞等答复**（超时 124，答复之后仍会进邮箱） |
+| `peers_steer` | 给忙着的 peer 排一条备注，等它 `idle` 再唤醒投递；不往运行中的 turn 注入 |
 | `peers_push` | 把对方忙时排队的邮件补投（`idle` 才投，`waiting` 返回 5） |
 | `peers_me` | 声明/查看 `doing`（在干什么）与 `charter`（负责什么），别人靠它找你 |
 | `peers_inbox` | 读某 peer 的未读邮件，`ack=true` 归档；每条前标注 `authority` |
