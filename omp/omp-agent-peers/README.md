@@ -17,6 +17,9 @@ pane / git worktree 隔离，全部以原生工具形式暴露（不需要先读
 | `peers_ask` | 提问并**阻塞等答复**（超时 124，答复之后仍会进邮箱） |
 | `peers_steer` | 给忙着的 peer 排一条备注，等它 `idle` 再唤醒投递；不往运行中的 turn 注入 |
 | `peers_push` | 把对方忙时排队的邮件补投（`idle` 才投，`waiting` 返回 5） |
+| `peers_inflight` | 看谁手里有认领（ack）未结清的消息 |
+| `peers_redeliver` | 把未结清认领放回邮箱并尝试唤醒 |
+| `peers_settle` | 只把认领标为已处理（读回执不需要回复时用） |
 | `peers_me` | 声明/查看 `doing`（在干什么）与 `charter`（负责什么），别人靠它找你 |
 | `peers_inbox` | 读某 peer 的未读邮件，`ack=true` 归档；每条前标注 `authority` |
 | `peers_reply` | 按消息 id 回信，收件人从邮件头取，自动串线程 |

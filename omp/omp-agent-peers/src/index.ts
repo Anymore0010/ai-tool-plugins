@@ -178,6 +178,41 @@ export default function agentPeers(pi: ExtensionAPI) {
 	})
 
 	pi.registerTool({
+		name: "peers_inflight",
+		label: "Peers: inflight",
+		description:
+			"List messages a peer claimed with inbox --ack but has not settled with reply/done — the sign of a turn that died mid-task. Shows each peer's live status next to the claim.",
+		parameters: z.object({ peer: z.string().optional() }),
+		async execute(_id, params, signal) {
+			const args = ["inflight"]
+			if (params.peer) args.push(params.peer)
+			return out(await run(args, signal), "no claimed (unresolved) messages")
+		},
+	})
+
+	pi.registerTool({
+		name: "peers_redeliver",
+		label: "Peers: redeliver",
+		description:
+			"Put a peer's claimed-but-unresolved messages back in its mailbox and try to wake it — how a task is recovered after the peer crashed or was closed mid-turn.",
+		parameters: z.object({ peer: z.string() }),
+		async execute(_id, params, signal) {
+			return out(await run(["redeliver", params.peer], signal), "redeliver produced no output")
+		},
+	})
+
+	pi.registerTool({
+		name: "peers_settle",
+		label: "Peers: settle",
+		description:
+			"Mark a peer's claimed mail as handled without sending a reply or done — use it after reading informational mail (e.g. the orchestrator's inbox) so inflight stays clean.",
+		parameters: z.object({ peer: z.string() }),
+		async execute(_id, params, signal) {
+			return out(await run(["settle", params.peer], signal), "settle produced no output")
+		},
+	})
+
+	pi.registerTool({
 		name: "peers_push",
 		label: "Peers: push",
 		description:
