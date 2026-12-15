@@ -12,7 +12,9 @@ pane / git worktree 隔离，全部以原生工具形式暴露（不需要先读
 | 工具 | 作用 |
 | --- | --- |
 | `peers_ls` | 所有 peer + 实时状态（working/idle/waiting/gone） |
-| `peers_status` | 单个 peer 的 status / pane / pid / cwd / parent |
+| `peers_status` | 单个 peer 的 status / pane / pid / cwd / parent / doing / charter / origin |
+| `peers_find` | 按 name/role/cwd/doing/charter 找人 |
+| `peers_register` | 收养已有 Kero 会话/pane（会话 id 解析成具体 pane，origin=external，close 默认拒关） |
 | `peers_send` | 写邮箱 + 唤醒；返回消息 id，供后续 `reply` 引用 |
 | `peers_ask` | 提问并**阻塞等答复**（超时 124，答复之后仍会进邮箱） |
 | `peers_steer` | 给忙着的 peer 排一条备注，等它 `idle` 再唤醒投递；不往运行中的 turn 注入 |
@@ -21,11 +23,11 @@ pane / git worktree 隔离，全部以原生工具形式暴露（不需要先读
 | `peers_redeliver` | 把未结清认领放回邮箱并尝试唤醒 |
 | `peers_settle` | 只把认领标为已处理（读回执不需要回复时用） |
 | `peers_me` | 声明/查看 `doing`（在干什么）与 `charter`（负责什么），别人靠它找你 |
-| `peers_inbox` | 读某 peer 的未读邮件，`ack=true` 归档；每条前标注 `authority` |
+| `peers_inbox` | 读某 peer 的未读邮件，`ack=true` 认领进 `.doing`（reply/done 才结清）；每条前标注 `authority` |
 | `peers_reply` | 按消息 id 回信，收件人从邮件头取，自动串线程 |
 | `peers_done` | peer 报完成给它的 parent |
 | `peers_spawn` | 起一个 peer（可选 `worktree` 独立分支 / `session` 独立会话），`task` 作为邮件投递 |
-| `peers_close` | 关 pane 并注销；`purge=true` 另删 worktree 与分支 |
+| `peers_close` | 关 pane 并注销（非 spawn 的 external peer 拒绝，需 `--force`）；`purge=true` 另删 worktree 与分支 |
 | `peers_doctor` | 自检 kero/CLI/注册表行/安装状态 |
 
 ## 安装

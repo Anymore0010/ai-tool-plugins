@@ -1,6 +1,6 @@
 {
   "name": "omp-agent-peers",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Multi-session agent coordination for omp: a peer registry, a durable audited mailbox, and Kero pane/worktree orchestration exposed as native tools.",
   "type": "module",
   "omp": {

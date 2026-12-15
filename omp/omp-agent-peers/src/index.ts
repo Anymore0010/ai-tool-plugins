@@ -110,6 +110,25 @@ export default function agentPeers(pi: ExtensionAPI) {
 	})
 
 	pi.registerTool({
+		name: "peers_register",
+		label: "Peers: register",
+		description:
+			"Adopt an existing Kero pane or session (id from kero ls) as a peer under a name: a session id is resolved to its concrete pane, origin=external, and close refuses it unless forced. Use it to collaborate with live sessions agents did not spawn.",
+		parameters: z.object({
+			name: z.string(),
+			pane: z.string(),
+			role: z.string().optional(),
+			parent: z.string().optional(),
+		}),
+		async execute(_id, params, signal) {
+			const args = ["register", params.name, "--pane", params.pane]
+			if (params.role) args.push("--role", params.role)
+			if (params.parent) args.push("--parent", params.parent)
+			return out(await run(args, signal), "register produced no output")
+		},
+	})
+
+	pi.registerTool({
 		name: "peers_send",
 		label: "Peers: send",
 		description:
