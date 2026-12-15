@@ -164,11 +164,13 @@ export default function agentPeers(pi: ExtensionAPI) {
 			peer: z.string(),
 			text: z.string(),
 			timeout: z.number().optional(),
+			replace: z.boolean().optional(),
 			from: z.string().optional(),
 		}),
 		async execute(_id, params, signal) {
 			const args = ["steer", params.peer]
 			if (params.timeout !== undefined) args.push("--timeout", String(params.timeout))
+			if (params.replace) args.push("--replace")
 			if (params.from) args.push("--as", params.from)
 			args.push("--", params.text)
 			return out(await run(args, signal), "steer produced no output")
