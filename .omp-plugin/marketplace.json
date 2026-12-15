@@ -55,6 +55,14 @@
       "description": "并发分片自更新：/omp-update 多连接下载 GitHub release 二进制，绕过 omp update 单连接限速。",
       "license": "MIT",
       "category": "utility"
+    },
+    {
+      "name": "omp-agent-peers",
+      "source": "./omp/omp-agent-peers",
+      "version": "0.1.0",
+      "description": "多会话协作：peer 注册表 + 持久可审计邮箱 + Kero pane/worktree 编排，以原生工具暴露（peers_spawn/send/inbox/reply/done/close）。",
+      "license": "MIT",
+      "category": "utility"
     }
   ]
 }

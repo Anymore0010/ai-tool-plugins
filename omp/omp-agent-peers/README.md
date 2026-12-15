@@ -1,0 +1,54 @@
+# omp-agent-peers
+
+让 omp 会话之间**互相派活并回收结果**：一个 peer 注册表、一个持久可审计的邮箱，加上 Kero 的
+pane / git worktree 隔离，全部以原生工具形式暴露（不需要先读 skill、也不需要手敲 shell）。
+
+本插件是 [agent-peers](https://github.com/Anymore0010/agent-peers) CLI 的 omp 适配层：
+**状态与逻辑都在那边**（`agents` 命令、`AGENTS.md` 协议、`mail/` 邮箱、`logs/all.log` 审计），
+这里只注册工具并转发。
+
+## 工具
+
+| 工具 | 作用 |
+| --- | --- |
+| `peers_ls` | 所有 peer + 实时状态（working/idle/waiting/gone） |
+| `peers_status` | 单个 peer 的 status / pane / pid / cwd / parent |
+| `peers_send` | 写邮箱 + 唤醒；返回消息 id，供后续 `reply` 引用 |
+| `peers_inbox` | 读某 peer 的未读邮件，`ack=true` 归档 |
+| `peers_reply` | 按消息 id 回信，收件人从邮件头取，自动串线程 |
+| `peers_done` | peer 报完成给它的 parent |
+| `peers_spawn` | 起一个 peer（可选 `worktree` 独立分支 / `session` 独立会话），`task` 作为邮件投递 |
+| `peers_close` | 关 pane 并注销；`purge=true` 另删 worktree 与分支 |
+
+## 安装
+
+```bash
+omp plugin install omp-agent-peers@ai-tool-plugins
+```
+
+开发时直接挂载：
+
+```bash
+omp -e ./omp/omp-agent-peers/src/index.ts
+```
+
+## 前提：CLI 与数据目录
+
+工具要能找到 `agents` 命令，按顺序解析：
+
+1. `AGENTS_BIN` 环境变量（指向 `.../bin/agents`）
+2. `D:/Projects/agent-peers/bin/agents`
+3. `~/agent-peers/bin/agents`
+4. PATH 上的 `agents`
+
+数据（`peers.tsv`、`mail/`、`logs/`、`state/`）默认在 `D:/Projects/agent-peers`，
+可用 `AGENTS_ROOT` 改写。CLI 与协议见该仓库的 `AGENTS.md`。
+
+## 边界（工具描述里也写了）
+
+- 只在 peer `idle` 时唤醒；`working` 排队，`waiting`（它在等人/弹窗）不注入。
+- 投递 ≠ 处理：邮件落盘持久，没人读就一直躺着；发给未注册名字只警告 `queued only`。
+- `spawn` 只等到待命轮结束，`task` 作为 `kind=task` 邮件投递，可 `reply`。
+- `close` 拒绝关本会话自己的 pane；worktree/分支默认保留，清理用 `purge`。
+
+MIT。
