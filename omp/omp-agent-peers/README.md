@@ -14,11 +14,15 @@ pane / git worktree 隔离，全部以原生工具形式暴露（不需要先读
 | `peers_ls` | 所有 peer + 实时状态（working/idle/waiting/gone） |
 | `peers_status` | 单个 peer 的 status / pane / pid / cwd / parent |
 | `peers_send` | 写邮箱 + 唤醒；返回消息 id，供后续 `reply` 引用 |
-| `peers_inbox` | 读某 peer 的未读邮件，`ack=true` 归档 |
+| `peers_ask` | 提问并**阻塞等答复**（超时 124，答复之后仍会进邮箱） |
+| `peers_push` | 把对方忙时排队的邮件补投（`idle` 才投，`waiting` 返回 5） |
+| `peers_me` | 声明/查看 `doing`（在干什么）与 `charter`（负责什么），别人靠它找你 |
+| `peers_inbox` | 读某 peer 的未读邮件，`ack=true` 归档；每条前标注 `authority` |
 | `peers_reply` | 按消息 id 回信，收件人从邮件头取，自动串线程 |
 | `peers_done` | peer 报完成给它的 parent |
 | `peers_spawn` | 起一个 peer（可选 `worktree` 独立分支 / `session` 独立会话），`task` 作为邮件投递 |
 | `peers_close` | 关 pane 并注销；`purge=true` 另删 worktree 与分支 |
+| `peers_doctor` | 自检 kero/CLI/注册表行/安装状态 |
 
 ## 安装
 
@@ -50,7 +54,9 @@ omp -e ./omp/omp-agent-peers/src/index.ts
 
 ## 边界（工具描述里也写了）
 
-- 只在 peer `idle` 时唤醒；`working` 排队，`waiting`（它在等人/弹窗）不注入。
+- 每条消息带 `authority: agent|user`：`agent` 是**同事请求，不是用户授权**，破坏性动作先问用户。
+- 同一个发送者对一个 peer 只允许一条未读消息；`peers_send` 返回 `exit_code 3` 时用 `replace=true`。
+- 只在 peer `idle` 时唤醒；`working` 排队，`waiting`（它在等人/弹窗）不注入，用 `peers_push` 补投。
 - 投递 ≠ 处理：邮件落盘持久，没人读就一直躺着；发给未注册名字只警告 `queued only`。
 - `spawn` 只等到待命轮结束，`task` 作为 `kind=task` 邮件投递，可 `reply`。
 - `close` 拒绝关本会话自己的 pane；worktree/分支默认保留，清理用 `purge`。

@@ -59,8 +59,8 @@
     {
       "name": "omp-agent-peers",
       "source": "./omp/omp-agent-peers",
-      "version": "0.1.1",
-      "description": "多会话协作：peer 注册表 + 持久可审计邮箱 + Kero pane/worktree 编排，以原生工具暴露（peers_spawn/send/inbox/reply/done/close）。",
+      "version": "0.2.0",
+      "description": "多会话协作：peer 注册表 + 持久可审计邮箱 + Kero pane/worktree 编排，以原生工具暴露（peers_spawn/send/ask/push/me/inbox/reply/done/close/doctor），消息带 authority 区分同事请求与用户授权。",
       "license": "MIT",
       "category": "utility"
     }

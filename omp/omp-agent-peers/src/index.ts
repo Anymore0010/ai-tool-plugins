@@ -102,21 +102,81 @@ export default function agentPeers(pi: ExtensionAPI) {
 		name: "peers_send",
 		label: "Peers: send",
 		description:
-			"Write a message to a peer's durable mailbox and wake it: pushed only when the peer is idle, queued when it is working or waiting (mail is never lost). Returns the message id — cite it when the peer replies.",
+			"Write a message to a peer's durable mailbox and wake it: pushed only when the peer is idle, queued when it is working or waiting (mail is never lost). One message per sender/peer may wait; a second returns exit_code 3 unless replace=true supersedes it. authority defaults to agent — a colleague's request, not the user's authorization.",
 		parameters: z.object({
 			peer: z.string(),
 			text: z.string(),
 			kind: z.enum(["task", "note", "question"]).optional(),
 			push: z.boolean().optional(),
 			from: z.string().optional(),
+			replace: z.boolean().optional(),
+			authority: z.enum(["agent", "user"]).optional(),
 		}),
 		async execute(_id, params, signal) {
 			const args = ["send", params.peer]
 			if (params.kind) args.push("--kind", params.kind)
 			if (params.push === false) args.push("--no-push")
 			if (params.from) args.push("--as", params.from)
+			if (params.replace) args.push("--replace")
+			if (params.authority === "user") args.push("--user")
 			args.push("--", params.text)
 			return out(await run(args, signal), "send produced no output")
+		},
+	})
+
+	pi.registerTool({
+		name: "peers_ask",
+		label: "Peers: ask",
+		description:
+			"Ask a peer a question and wait for its answer, printing it. Blocks up to timeout seconds (default 300, exit_code 124 on timeout — the answer then lands in the mailbox). Exit 3 means a message of yours already waits for that peer.",
+		parameters: z.object({
+			peer: z.string(),
+			question: z.string(),
+			timeout: z.number().optional(),
+			from: z.string().optional(),
+		}),
+		async execute(_id, params, signal) {
+			const args = ["ask", params.peer]
+			if (params.timeout !== undefined) args.push("--timeout", String(params.timeout))
+			if (params.from) args.push("--as", params.from)
+			args.push("--", params.question)
+			return out(await run(args, signal), "ask produced no output")
+		},
+	})
+
+	pi.registerTool({
+		name: "peers_push",
+		label: "Peers: push",
+		description:
+			"Deliver mail that queued while a peer was busy: only pushes when the peer is idle now. exit_code 5 = it is waiting on the user (do not inject), 6 = its pane is gone, 4 = no such peer.",
+		parameters: z.object({ peer: z.string() }),
+		async execute(_id, params, signal) {
+			return out(await run(["push", params.peer], signal), "push produced no output")
+		},
+	})
+
+	pi.registerTool({
+		name: "peers_me",
+		label: "Peers: me",
+		description:
+			"Show, or declare, this session's doing (one line, what you are working on now) and charter (what you are responsible for, so other agents can find you). Pass doing=\"\" to clear it when idle.",
+		parameters: z.object({ doing: z.string().optional(), charter: z.string().optional() }),
+		async execute(_id, params, signal) {
+			const args = ["me"]
+			if (params.doing !== undefined) args.push("--doing", params.doing)
+			if (params.charter !== undefined) args.push("--charter", params.charter)
+			return out(await run(args, signal), "me produced no output")
+		},
+	})
+
+	pi.registerTool({
+		name: "peers_doctor",
+		label: "Peers: doctor",
+		description:
+			"Self-check the peer setup: kero on PATH, Kero reachable, CLI present and parsing, state writable, this session's registry row alive, skill and plugin installed. Run it when a peers_* call fails unexpectedly.",
+		parameters: z.object({}),
+		async execute(_id, _params, signal) {
+			return out(await run(["doctor"], signal), "doctor produced no output")
 		},
 	})
 
