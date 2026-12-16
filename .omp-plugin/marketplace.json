@@ -59,7 +59,7 @@
     {
       "name": "omp-agent-peers",
       "source": "./omp/omp-agent-peers",
-      "version": "0.6.2",
+      "version": "0.6.3",
       "description": "多会话协作：peer 注册表 + 持久可审计邮箱 + 共享任务板（revision CAS / 依赖 DAG / 写范围提示）+ Kero pane/worktree 编排，以原生工具暴露（peers_spawn/send/ask/task/me/inbox/reply/done/close/doctor），消息带 authority 区分同事请求与用户授权。",
       "license": "MIT",
       "category": "utility"
