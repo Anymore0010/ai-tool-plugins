@@ -1,8 +1,8 @@
 # magpie-loomy-connect
 
-把 **Loomy 账号**接入 [magpie](https://usemagpie.ai/)，**零配置** —— 复用桌面应用自身的登录态，你无需在 magpie 里再登录一次，也不需要 API Key，**不依赖 omp**。
+把 **Loomy 账号**接入 [magpie](https://usemagpie.ai/)，**零配置** —— 复用桌面应用自身的登录态，你无需在 magpie 里再登录一次，也不需要 API Key，**不依赖 omp**。另外支持 Loomy 的**每日自动签到**（需要额外提供网页会话 `loomy_web_session`，见下）。
 
-模型以 `loomy/<id>` 出现（例如 `loomy/DeepSeek-V4.1-Flash`、`loomy/GLM-5.3-Flash`、`loomy/spark-x`），与其它供应商一样可供所有 agent 使用。
+模型以 `loomy/<id>` 出现（例如 `loomy/spark-x2.6`、`loomy/GLM-5.3-Flash`、`loomy/deepseek-v4.1-flash-1017`），与其它供应商一样可供所有 agent 使用。
 
 > ⚠️ 仅供个人研究/学习用途 —— 驱动的是**你自己的** Loomy 账号，仅在本机运行。与讯飞 / xfinfr / Loomy 无任何关联；请遵守相应服务条款。
 
@@ -13,7 +13,8 @@ Loomy 没有推理 API Key：登录讯飞账号后拿到的 **账号 session 令
 1. **读登录态** —— `{Loomy 配置根}/userData/auth-session.json` 的 `session`（32 位十六进制）。配置根在 **Windows 上是 `C:\Users\Public\Loomy\<sha256(用户名) 前 12 位>\`**（`%APPDATA%\Loomy` 只有 Chromium 缓存），可用 `LOOMY_CONFIG_ROOT` 覆盖。
 2. **取基址** —— 优先读桌面端**实际部署**的 `opencode.json` 里 `provider.imodel.options.baseURL`（生产为 `https://loomyad.xunfei.cn/api/v1`），其次生产默认值。
 3. **按模型直连** —— magpie 用 `@ai-sdk/openai-compatible` 与平台对话，模型名册来自 `GET /models`（服务端控制）。
-4. **补齐两个必要头** —— 账号 session 同时以 `token` 与 `Authorization: Bearer` 发出（不同面读不同的那个），并且**每个请求新铸一个 `traceparent`**：缺了它 `chat/completions` 会挂死到超时（桌面端源码里就写着这条实测）。
+4. **补齐必要头** —— 账号 session 同时以 `token` 与 `Authorization: Bearer` 发出（不同面读不同的那个），并带上 Loomy 2.0 客户端身份（`X-Loomy-Client`、`X-Loomy-Kernel`、`X-Loomy-Device-ID`、每请求新铸的 `traceparent` 与 `TurnId`）；请求体一律 `application/json;charset=utf-8`（缺 charset 上游会按 GBK 解码中文）。业务码 `020002`/`100002` 表示登录态失效，会被翻成 magpie 能识别的 401。
+5. **每日签到** —— 调 `https://loomy.xunfei.cn/api/workspace/points/daily-check-in`，携带网页会话 Cookie `loomy_web_session` 和北京时间的 `businessDate`。签到成功才会把当日赠送积分入账；该接口幂等，重复调用返回同样结果，因此只报「今日已签到」，不声称本次新领。
 
 ### 实测到的上游行为（逆向结论）
 
@@ -23,25 +24,37 @@ Loomy 没有推理 API Key：登录讯飞账号后拿到的 **账号 session 令
 | 鉴权 | 账号 session 以 `token` + `Authorization: Bearer` 双头发送 | loader 两个都设，并覆盖调用方传来的凭据 |
 | `traceparent` | 缺失即挂死到超时 | 每请求新铸 |
 | 模型名册 | `GET /models` 带 `protocol` / `context_length` / `max_output_tokens` / `reasoning_efforts` / `default_reasoning_effort` / `capabilities` | 全量映射到模型配置（上限、推理档位、图片输入、工具调用） |
-| 模型类型 | `type` 分 `chat` 与 `image`；生图模型不是对话模型 | 只暴露 `chat` |
+| 模型类型 | `type` 分 `chat` 与 `image`；视频模型（Seedance）虽是 `chat` 但输出模态只有 `video` | 只暴露 `type=chat` 且输出含 `text` 的对话模型 |
 | 点数倍率 | **印在显示名里**（`DeepSeek V4.1 Flash(x2.0)`、`（x0.8）`），`x0.0` 为限时免费 | 解析为 magpie 的 `rate`（模型选择器会显示）；`x0.0` 标为 `free` |
-| 点数模型 | **两个池子**：**每日积分**（平台每天赠送 **5000** 分，按 `dailyCycleDate` 每日重置）与**长期积分**（做任务或「重置」获得，无上限）。可用总额 = 两者之和 | 额度卡片把**两个池子都画成进度条**（见下） |
-| 点数结构 | 个人账号**没有**独立余额接口（`team-points/balance` 回 `当前未切换到团队`），但 `GET /api/v1/points/records?...&recordType=all` 同时给出两个桶：`balance`（长期池）、`dailyBalance`（**每日池**）、`availableBalance`（两者之和）；每条记录带 `dailyCycleDate` 与 `consumeSource` | 额度卡片用这个接口 |
-| 两个池子的总量 | **都不发布**（`dailyLimitPoints` 那一族字段服务端从不返回） | 都用账本反推：每日 `grant = dailyBalance + 今日 daily 净消耗`（实测 `4962 + 38 = 5000` 整数自证）；长期 `longEarned = balance + 从长期池的累计扣减`。两者的"读够"标准不同：每日只要走出今天这个周期即可，长期要读到账本末尾；整本账在 **4 秒预算**内读不完时，长期那条就不显示比例（不给假分母），每日那条不受影响 |
+| 点数模型 | **两个池子**：**每日积分**（平台每天赠送 **5000** 分，按北京时间每日重置）与**长期积分**（做任务或「重置」获得，无上限）。可用总额 = 两者之和 | 额度卡片显示每日积分进度条（对照 5000 分或服务端给出的上限），余额显示两池合计 |
+| 点数结构 | 个人账号**没有**独立余额接口（`team-points/balance` 回 `当前未切换到团队`）；`GET /api/v2/points/records?pageNo=1&pageSize=1&direction=debit&granularity=chat` 一次返回 `balance`（长期池）、`dailyBalance`（**每日池**）；有 `dailyLimitPoints`/`dailyRemainingPoints` 时也一并使用 | 额度卡片用这个接口（v1 明细账分页不稳定且数据量大，不再翻账本）；v2 偶发业务错误时重试一次，仍失败则退回 v1 首页余额，避免额度卡片偶发消失 |
+| 两个池子的总量 | 每日池平台固定赠送 **5000** 分，`dailyLimitPoints` 那一族字段服务端通常不返回；长期池总量也不发布 | 每日进度条用 `dailyRemainingPoints/dailyLimitPoints`，缺省时用账本余额对照 5000 分并夹在 0–100%；长期池只显示余额，不编造分母；`balance` 显示两池可用合计 |
 | 点数服务基址 | 桌面端 `points-config.json` 里存的可能是**另一个环境**（会拒绝当前登录态） | 默认取推理同源（可用 `LOOMY_POINTS_BASE` 覆盖） |
 | 思考开关 | `enable_thinking` 与 `reasoning_effort` 都接受 | 名册的 `reasoning_efforts` → magpie variants（`reasoningEffort`） |
+| 模型类型 | 生图模型 `type=image`；视频模型（Seedance）虽是 `type=chat`，但输出模态只有 `video` | 只保留输出含 `text` 的对话模型 |
+| 网页签到 | `POST https://loomy.xunfei.cn/api/workspace/points/daily-check-in`，需 `loomy_web_session` Cookie，网关 session 不能代替它，也没有接口互换 | 账号里可选保存网页会话；没有就只报失败原因，不发请求；Cookie 失效不影响对话登录态 |
 
 ## 安装
 
 ```bash
 magpie plugin add /path/to/ai-tool-plugins/magpie/magpie-loomy-connect
-magpie plugin login loomy            # 只有一个方式：用桌面端的登录态
+magpie plugin login loomy            # 用桌面端的登录态；会顺带询问可选的网页会话
 magpie plugin                        # loomy (Loomy, N models)  signed in as <手机号>
 magpie provider test loomy           # 每个 API 发一个很小的请求
-magpie quota                         # 两条进度条：每日 4962/5000 分（1%）、长期 10500/10500 分（0%）
+magpie quota                         # 每日进度条：4962 / 5000 分（1%），余额为两池合计
 ```
 
 装好后 agent 就能用 `loomy/<model>`，和其它供应商的模型一样。
+
+### 打开每日自动签到
+
+1. 在浏览器打开 <https://loomy.xunfei.cn> 并登录 Loomy 账号。
+2. 从浏览器开发者工具 → Cookies 里复制 `loomy_web_session` 的值（整段 `Cookie` 头也可以，插件会截出它）。
+3. 重新执行 `magpie plugin login loomy`，在「网页会话 loomy_web_session」提示处粘贴并回车。
+
+magpie 设置里保持 `pluginCheckins.loomy` 开启（本机 `settings.json` 已开），它就会每天自动调用插件的 `checkin` 钩子；
+手动想刷新网页会话时同样重跑第 3 步即可。没有填网页会话时对话照常工作，只是签到会明确报缺少 `loomy_web_session`。
+网页会话过期时签到报 HTTP 401/重定向，按第 1–3 步换一个新值即可，不影响对话的登录态。
 
 ## 环境变量（可选）
 
@@ -51,6 +64,8 @@ magpie quota                         # 两条进度条：每日 4962/5000 分（
 | `LOOMY_SESSION` | 直接给出账号 session，完全跳过桌面应用 |
 | `LOOMY_API_BASE` | 覆盖推理基址 |
 | `LOOMY_POINTS_BASE` | 覆盖点数服务基址 |
+| `LOOMY_WEB_BASE` | 覆盖网页签到基址（默认 `https://loomy.xunfei.cn`） |
+| `LOOMY_WEB_SESSION` | 直接提供网页会话 `loomy_web_session`（优先于账号里保存的值） |
 
 ## 测试
 
@@ -63,7 +78,7 @@ m plugin add /path/to/ai-tool-plugins/magpie/magpie-loomy-connect </dev/null
 m plugin
 m plugin login loomy
 m provider test loomy
-m provider test loomy spark-x       # 指定模型
+m provider test loomy spark-x2.6    # 指定模型
 m quota
 ```
 
@@ -75,9 +90,14 @@ m quota
 
 通过本插件发出的对话**会像桌面端一样被服务端记录**，这**不是插件行为**，无法从插件侧关闭：
 
-- 插件唯一的落盘是**无** —— 账号 session 来自桌面端文件，插件不复制、不改写（magpie 自己会把"已登录"状态写进它的 `plugin-auth.json`，其中不含令牌）。
+- 插件自己不写任何文件 —— 账号 session 来自桌面端文件，插件不复制、不改写。magpie 会把"已登录"状态写进它的 `plugin-auth.json`；其中通常不含网关令牌，但如果你填写了网页会话 `loomy_web_session`，它由 magpie 保存在那里供每日签到使用。
 - 记录发生在**服务端，按账号归档**。
 - 结论：这是**上游账号属性**，不是可配置项。
+
+## 关于网页会话
+
+`loomy_web_session` 是 loomy.xunfei.cn 网站的登录 Cookie，只用于每日签到。它和桌面端/网关的账号 session 是两套凭据，不能互相替代。
+不填它不会影响模型调用；填错或过期只会让每日签到失败，并把原因写进 magpie 的签到记录。
 
 ## 免责声明
 

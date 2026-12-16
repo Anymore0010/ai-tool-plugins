@@ -25,7 +25,7 @@
  * own state to `C:\Users\Public\Loomy\<sha256(用户名)前 12 位>\`.
  */
 
-import { createHash } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { existsSync, readFileSync } from "node:fs"
 import { homedir, userInfo } from "node:os"
 import { join } from "node:path"
@@ -37,9 +37,19 @@ const NPM = "@ai-sdk/openai-compatible"
 /** Production inference base. */
 const DEFAULT_API_BASE = "https://loomyad.xunfei.cn/api/v1"
 /** Points/account service, where the balance lives. */
-const DEFAULT_POINTS_BASE = "https://ossptest.voicecloud.cn/loomy/integration"
+const DEFAULT_POINTS_BASE = "https://loomyad.xunfei.cn"
+/** The website that owns the daily check-in. */
+const DEFAULT_WEB_BASE = "https://loomy.xunfei.cn"
 /** Product version the platform expects in the version header. */
 const PRODUCT_VERSION = "1.3.0"
+/** Loomy 2.0 client identity, sent on model requests. */
+const CLIENT_VERSION = "2.0.0"
+const CLIENT_KERNEL = "pi/1.4.0"
+/** Request timeout for the website check-in. */
+const REQUEST_TIMEOUT_MS = 20_000
+/** Platform business codes: success, and the two meanings of an ended session. */
+const OK = "000000"
+const AUTH_CODES = new Set(["020002", "100002"])
 
 /** Points at Loomy's config root. */
 const CONFIG_ROOT_ENV = "LOOMY_CONFIG_ROOT"
@@ -49,6 +59,10 @@ const SESSION_ENV = "LOOMY_SESSION"
 const API_BASE_ENV = "LOOMY_API_BASE"
 /** Overrides the points service base. */
 const POINTS_BASE_ENV = "LOOMY_POINTS_BASE"
+/** Overrides the website base used by the daily check-in. */
+const WEB_BASE_ENV = "LOOMY_WEB_BASE"
+/** Supplies loomy_web_session without storing it on the account. */
+const WEB_SESSION_ENV = "LOOMY_WEB_SESSION"
 
 /** The store's file name inside `<root>/userData`. */
 const SESSION_STORE = "auth-session.json"
@@ -80,6 +94,8 @@ interface StoredAuth {
   type?: string
   source?: string
   accountId?: string
+  /** The website's loomy_web_session cookie, for the daily check-in. */
+  webSession?: string
 }
 
 /** One catalogue row, normalized out of Loomy's richer shape. */
@@ -126,6 +142,62 @@ function safeParse(text: string): unknown {
   } catch {
     return undefined
   }
+}
+
+/** A non-empty deduplicated list of lowercase strings, or `undefined`. */
+function stringList(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const list = value
+    .map(asText)
+    .filter((entry): entry is string => entry !== undefined)
+    .map((entry) => entry.toLowerCase())
+  return list.length > 0 ? [...new Set(list)] : undefined
+}
+
+/**
+ * The website session, kept as the value of the `loomy_web_session` cookie.
+ * A paste of `loomy_web_session=…` or of a whole Cookie header is cut to that
+ * value; anything that cannot sit in a Cookie header is not a session.
+ */
+function webSessionOf(raw: unknown): string {
+  const text = asText(raw)
+  if (text === undefined) return ""
+  const cookie = text.replace(/^cookie:\s*/iu, "")
+  const named = /(?:^|;\s*)loomy_web_session=([^;]*)/u.exec(cookie)
+  const value = (named?.[1] ?? cookie).trim()
+  if (value === "" || /[\s;,"\\\x00-\x1f\x7f]/u.test(value)) return ""
+  return value
+}
+
+/** The platform's business day, YYYY-MM-DD in Beijing, regardless of local zone. */
+function businessDate(now = Date.now()): string {
+  return new Date(now + 8 * 3_600_000).toISOString().slice(0, 10)
+}
+
+/** A session that the platform says has ended. */
+function lapsedError(message: string): Error & { signIn: "expired" } {
+  return Object.assign(new Error(message), { signIn: "expired" as const })
+}
+
+/** Whether a response payload carries one of the platform's ended-session codes. */
+function codeOf(payload: unknown): string | undefined {
+  return asText(asRecord(payload)?.code)
+}
+
+/** A web refusal's code/message, or the start of its body. */
+function webSaid(payload: unknown, text: string): string {
+  const record = asRecord(payload)
+  const error = asRecord(record?.error)
+  const words = [
+    typeof record?.error === "string" ? record.error : asText(error?.code),
+    asText(error?.message),
+    record?.code === undefined ? undefined : String(record.code),
+    asText(record?.message),
+    asText(record?.msg),
+  ].filter((word): word is string => word !== undefined && word !== "")
+  if (words.length > 0) return [...new Set(words)].join(" ")
+  const said = text.replace(/\s+/gu, " ").trim()
+  return said.length > 200 ? `${said.slice(0, 200).trimEnd()}…` : said
 }
 
 // -- the desktop's sign-in -----------------------------------------------------
@@ -223,6 +295,11 @@ function liveApiBase(): string {
  * session). Points live on the same host as inference in practice, so that is
  * the trustworthy default.
  */
+function liveWebBase(): string {
+  const override = asText(process.env[WEB_BASE_ENV])
+  return (override ?? DEFAULT_WEB_BASE).replace(/\/+$/u, "")
+}
+
 function livePointsBase(): string {
   const override = asText(process.env[POINTS_BASE_ENV])
   if (override !== undefined) return override.replace(/\/+$/u, "")
@@ -248,18 +325,39 @@ function safeRead(path: string): string {
 }
 
 /**
- * The headers every Loomy call carries. The session goes out under both names,
- * and the trace context is minted fresh so two requests never share a span.
+ * A per-account install id, shaped like the desktop client's own UUID.
+ * Loomy 2.0 expects X-Loomy-Device-ID on model requests, and keeping it
+ * stable per account makes the same account look like the same install.
  */
-function authHeaders(credential: Credential): Record<string, string> {
+function deviceId(credential: Credential): string {
+  const who = asText(credential.userid) ?? asText(credential.phone) ?? credential.session
+  const hash = createHash("sha256").update(`loomy-device:${who}`).digest("hex")
+  const variant = ((parseInt(hash[16] ?? "0", 16) & 0x3) | 0x8).toString(16)
+  return `desktop-${hash.slice(0, 8)}-${hash.slice(8, 12)}-4${hash.slice(13, 16)}-${variant}${hash.slice(17, 20)}-${hash.slice(20, 32)}`
+}
+
+/**
+ * The headers every Loomy call carries. The session goes out under both names,
+ * the trace context and turn id are fresh per request, and the client identity
+ * matches Loomy 2.0's own fingerprint.
+ */
+function authHeaders(
+  credential: Credential,
+  options: { kernel?: boolean; purpose?: string } = {},
+): Record<string, string> {
   return {
     Accept: "application/json",
     token: credential.session,
     Authorization: `Bearer ${credential.session}`,
     "loomy-version": PRODUCT_VERSION,
-    traceparent: `00-${randomHex(16)}-${randomHex(8)}-01`,
     InvokeOrigin: "loomy-desktop",
     "X-Loomy-Source": "desktop",
+    "X-Loomy-Client": `loomy-desktop/${CLIENT_VERSION}`,
+    ...(options.kernel === true || options.kernel === undefined ? { "X-Loomy-Kernel": CLIENT_KERNEL } : {}),
+    ...(options.purpose === undefined ? {} : { "X-Loomy-Request-Purpose": options.purpose }),
+    traceparent: `00-${randomHex(16)}-${randomHex(8)}-01`,
+    TurnId: randomUUID(),
+    "X-Loomy-Device-ID": deviceId(credential),
   }
 }
 
@@ -270,15 +368,13 @@ function randomHex(bytes: number): string {
 }
 
 /**
- * The account's point buckets, and how much of today's has been spent.
+ * The account's point buckets, as the balance endpoint reports them.
  *
- * The platform publishes no total for the daily bucket, but it does not need
- * one: records are newest-first and carry the cycle date, so the bucket's
- * starting grant is what is left plus what was spent out of it today —
- * `dailyBalance + consumedToday`. Coverage of *today* is what makes that
- * honest, so `consumed` stays undefined unless every record of the newest
- * cycle was read (a short page, or the first record of an older cycle, ends
- * the walk).
+ * The v1 ledger walk this plugin used before was slow (minutes of records for
+ * an active account) and the platform's paged ledger proved inconsistent
+ * across pages, which made the derived daily total drift between reads. The
+ * v2 endpoint gives both wallet balances in one small request; the daily total
+ * is either published beside them or the platform's fixed 5000-point grant.
  */
 interface PointsSnapshot {
   /** The long-term pool as it stands. */
@@ -287,143 +383,86 @@ interface PointsSnapshot {
   dailyBalance?: number
   /** The two pools together: what a request may spend. */
   available?: number
-  /** Net points taken out of today's pool (credits count negative). */
-  consumed?: number
-  /** What today's pool started with; derived, not published. */
-  grant?: number
-  /** Net points ever taken out of the long-term pool. */
-  longSpent?: number
-  /**
-   * Everything ever credited into the long-term pool: what is left plus what
-   * was spent out of it. Only set when the whole ledger was read, because a
-   * partial read would put a wrong denominator under the bar.
-   */
-  longEarned?: number
-  cycleDate?: string
+  /** The vendor's own daily limit/remaining pair, when published. */
+  dailyLimit?: number
+  dailyRemaining?: number
 }
 
-const LEDGER_PAGE_SIZE = 100
-/** How many ledger pages one quota read may span before it gives up. */
-const LEDGER_MAX_PAGES = 10
-/**
- * Wall-clock budget for the whole ledger walk.
- *
- * Today's pool only needs the newest cycle, which the first page covers, but
- * the long-term pool wants the whole ledger. Reading it is best-effort: a
- * large account could otherwise turn one quota card into ten slow requests and
- * blow the caller's timeout, losing the daily window with it.
- */
-const LEDGER_BUDGET_MS = 4_000
-
-/**
- * Read the account's two point pools and what has been spent from each.
- *
- * The platform publishes no total for either pool, but the ledger supplies
- * both. Records are newest-first and carry their cycle date, so today's pool
- * started at `dailyBalance + consumedToday`; the long-term pool has held
- * `balance + spentFromIt` since it began. Coverage is what keeps that honest:
- * today's pool needs every record of the newest cycle, and the long-term pool
- * needs the whole ledger, so each is derived only from rows actually read.
- */
 async function pointsSnapshot(credential: Credential): Promise<PointsSnapshot> {
-  const rows: Record<string, unknown>[] = []
-  const snapshot: PointsSnapshot = {}
-  const deadline = Date.now() + LEDGER_BUDGET_MS
-  let total: number | undefined
-  /** Today's cycle is fully in hand, however much of the rest was read. */
-  let covered = false
-  /** The walk reached the end of the ledger. */
-  let complete = false
-  for (let pageNo = 1; pageNo <= LEDGER_MAX_PAGES; pageNo++) {
-    const payload = await requestJson(
-      `${livePointsBase()}/api/v1/points/records?pageNo=${pageNo}&pageSize=${LEDGER_PAGE_SIZE}&recordType=all`,
-      credential,
-      "points balance",
-    )
-    const outer = asRecord(payload)
-    const code = asText(outer?.code)
-    if (code !== undefined && code !== "000000") {
-      throw new Error(asText(outer?.desc) ?? `Loomy answered ${code}`)
+  const read = (payload: unknown): PointsSnapshot => {
+    const outer = asRecord(asRecord(payload)?.data)
+    const data = asRecord(outer?.data) ?? outer ?? {}
+    return {
+      balance: asNumber(data.balance),
+      dailyBalance: asNumber(data.dailyBalance),
+      available: asNumber(data.availableBalance),
+      dailyLimit: asNumber(data.dailyLimitPoints),
+      dailyRemaining: asNumber(data.dailyRemainingPoints),
     }
-    const data = asRecord(outer?.data)
-    if (data === undefined) break
-    if (pageNo === 1) {
-      snapshot.balance = asNumber(data.balance)
-      snapshot.dailyBalance = asNumber(data.dailyBalance)
-      snapshot.available = asNumber(data.availableBalance)
-    }
-    const list = Array.isArray(data.list) ? data.list : []
-    total = asNumber(data.total) ?? total
-    for (const entry of list) {
-      const row = asRecord(entry)
-      if (row !== undefined) rows.push(row)
-    }
-    if (rows.length === 0) {
-      covered = true
-      break
-    }
-    snapshot.cycleDate ??= asText(rows[0]?.dailyCycleDate)
-    // Rows are newest-first, so reaching the end of the ledger settles both
-    // questions at once; a short page is that same end.
-    if (total !== undefined && rows.length >= total) {
-      covered = true
-      complete = true
-      break
-    }
-    if (list.length < LEDGER_PAGE_SIZE) {
-      covered = true
-      complete = true
-      break
-    }
-    // Leaving the newest cycle is all today's pool needs; the long-term pool
-    // still needs the rest, so the walk keeps going until it runs out of time.
-    const lastCycle = asText(rows[rows.length - 1]?.dailyCycleDate)
-    if (lastCycle !== undefined && lastCycle !== snapshot.cycleDate) covered = true
-    if (covered && Date.now() >= deadline) break
   }
-  // Long-term pool: what it holds plus everything spent out of it. Non-daily
-  // spends are the only debits that touch it — the daily pool is drained first.
-  let longSpent = 0
-  for (const row of rows) {
-    if (asText(row.consumeSource) === "daily") continue
-    if (asText(row.direction) !== "debit") continue
-    longSpent += asNumber(row.pointsActual) ?? 0
+  const missing = (snapshot: PointsSnapshot) =>
+    snapshot.balance === undefined &&
+    snapshot.dailyBalance === undefined &&
+    snapshot.available === undefined &&
+    snapshot.dailyLimit === undefined &&
+    snapshot.dailyRemaining === undefined
+  let snapshot: PointsSnapshot | undefined
+  let lastError: unknown
+  // v2 occasionally answers a business-error envelope (系统内部错误). Retry
+  // once, then fall back to a single v1 ledger row, which carries the same
+  // balance fields; a transient read should not wipe the quota card.
+  for (let attempt = 0; attempt < 2 && snapshot === undefined; attempt++) {
+    try {
+      const payload = await requestJson(
+        `${livePointsBase()}/api/v2/points/records?pageNo=1&pageSize=1&direction=debit&granularity=chat`,
+        credential,
+        "points balance",
+      )
+      const candidate = read(payload)
+      if (!missing(candidate)) snapshot = candidate
+      else lastError = new Error("Loomy 积分响应没有返回余额字段")
+    } catch (error: unknown) {
+      if ((error as { signIn?: string } | null)?.signIn === "expired") throw error
+      lastError = error
+      if (attempt === 0) {
+        const { promise, resolve } = Promise.withResolvers<void>()
+        setTimeout(resolve, 150)
+        await promise
+      }
+    }
   }
-  snapshot.longSpent = longSpent
-  // A partial ledger would put a wrong denominator under the bar, so the
-  // long-term pool's total is only claimed once the walk reached the end.
-  if (complete && snapshot.balance !== undefined) {
-    snapshot.longEarned = snapshot.balance + longSpent
+  if (snapshot === undefined) {
+    try {
+      const payload = await requestJson(
+        `${livePointsBase()}/api/v1/points/records?pageNo=1&pageSize=1&recordType=all`,
+        credential,
+        "points balance",
+      )
+      const candidate = read(payload)
+      if (!missing(candidate)) snapshot = candidate
+    } catch (error: unknown) {
+      if ((error as { signIn?: string } | null)?.signIn === "expired") throw error
+      throw error ?? lastError
+    }
   }
-  const cycle = snapshot.cycleDate
-  if (!covered || cycle === undefined) return snapshot
-  let consumed = 0
-  for (const row of rows) {
-    if (asText(row.dailyCycleDate) !== cycle) continue
-    // Only today's pool is measured here; the long-term one is separate.
-    if (asText(row.consumeSource) !== "daily") continue
-    const points = asNumber(row.pointsActual) ?? 0
-    consumed += asText(row.direction) === "credit" ? -points : points
-  }
-  snapshot.consumed = consumed
-  if (snapshot.dailyBalance !== undefined && consumed >= 0) {
-    snapshot.grant = snapshot.dailyBalance + consumed
+  if (snapshot === undefined) {
+    throw lastError instanceof Error ? lastError : new Error(String(lastError ?? "Loomy 积分响应没有返回余额字段"))
   }
   return snapshot
 }
 
 /**
- * When the daily pool refills: the next local midnight after the cycle date
- * the ledger reports. The platform states the cycle as a calendar date, which
- * is the only boundary it ever names.
+ * When the daily pool refills: Beijing midnight after the given business date
+ * (YYYY-MM-DD), independent of the machine's own timezone.
  */
 function nextCycleStart(cycleDate: string | undefined): string | undefined {
   const match = cycleDate === undefined ? null : /^(\d{4})-(\d{2})-(\d{2})$/u.exec(cycleDate)
   if (match === null) return undefined
-  const start = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]))
-  if (Number.isNaN(start.getTime())) return undefined
-  start.setDate(start.getDate() + 1)
-  return start.toISOString()
+  const day = Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]))
+  if (Number.isNaN(day)) return undefined
+  // The platform's cycle date is a Beijing calendar day; the next cycle starts
+  // at Beijing midnight (UTC 16:00), independent of the machine's own zone.
+  return new Date(day + 86_400_000 - 8 * 3_600_000).toISOString()
 }
 
 /**
@@ -443,17 +482,33 @@ function parseModelRow(value: unknown): CatalogueModel | undefined {
   const row = asRecord(value)
   const id = row === undefined ? undefined : asText(row.id)
   if (row === undefined || id === undefined) return undefined
+  const type = (asText(row.type) ?? "chat").toLowerCase()
   // Image models share the protocol but are not a chat provider; only the
   // platform's own `type` tells them apart.
-  if ((asText(row.type) ?? "chat") !== "chat") return undefined
+  if (type !== "chat") return undefined
   const named = parseRate(asText(row.name) ?? id)
   const capabilities = asRecord(row.capabilities) ?? {}
   const efforts = Array.isArray(row.reasoning_efforts)
     ? row.reasoning_efforts.map(asText).filter((effort): effort is string => effort !== undefined)
     : []
-  const modalities = Array.isArray(capabilities.input_modalities)
-    ? capabilities.input_modalities.map(asText).filter((entry): entry is string => entry !== undefined)
-    : []
+  // Rows have nested capabilities today; newer flat rows may carry
+  // input_modalities / output_modalities at the top level.
+  const modalities =
+    stringList(capabilities.input_modalities) ??
+    stringList(asRecord(row.modalities)?.input) ??
+    stringList(asRecord(row.architecture)?.input_modalities) ??
+    stringList(row.input_modalities) ??
+    ["text"]
+  const outputs =
+    stringList(capabilities.output_modalities) ??
+    stringList(asRecord(row.modalities)?.output) ??
+    stringList(asRecord(row.architecture)?.output_modalities) ??
+    stringList(row.output_modalities) ??
+    ["text"]
+  // Video models also report type "chat" (Seedance), but they do not answer
+  // text chat; leave them out of the chat model list.
+  if (!outputs.includes("text")) return undefined
+  const vision = capabilities.vision === true || modalities.includes("image")
   return {
     id,
     name: named.name,
@@ -462,8 +517,8 @@ function parseModelRow(value: unknown): CatalogueModel | undefined {
     reasoningEfforts: efforts,
     defaultReasoningEffort: asText(row.default_reasoning_effort),
     reasoning: capabilities.reasoning === true || efforts.length > 0,
-    vision: capabilities.vision === true || modalities.includes("image"),
-    functionCalling: capabilities.function_calling === true,
+    vision,
+    functionCalling: capabilities.function_calling !== false,
     inputModalities: modalities,
     ...(named.rate === undefined ? {} : { rate: named.rate }),
     isDefault: row.is_default_model === true,
@@ -477,12 +532,72 @@ async function requestJson(
   what: string,
 ): Promise<unknown> {
   const response = await fetch(url, { headers: authHeaders(credential) })
-  if (response.status === 401 || response.status === 403) {
-    throw new Error("The Loomy platform refused the sign-in; sign in on the desktop app again")
-  }
   const payload: unknown = await response.json().catch(() => undefined)
-  if (!response.ok) throw new Error(`${what}: Loomy answered ${response.status}`)
+  const code = codeOf(payload)
+  if (code !== undefined && AUTH_CODES.has(code)) {
+    const said = asText(asRecord(payload)?.desc) ?? `code=${code}`
+    throw lapsedError(`Loomy 登录态已失效（${said}），请重新登录`)
+  }
+  if (response.status === 401 || response.status === 403) {
+    throw new Error(`${what}: Loomy refused the request (HTTP ${response.status}); check the network/proxy or sign in on the desktop app again`)
+  }
+  if (!response.ok) {
+    const said = asText(asRecord(payload)?.desc) ?? asText(asRecord(payload)?.message)
+    throw new Error(`${what}: Loomy answered ${response.status}${said === undefined ? "" : ` (${said})`}`)
+  }
+  if (code !== undefined && code !== OK) {
+    const said = asText(asRecord(payload)?.desc) ?? asText(asRecord(payload)?.message) ?? `code=${code}`
+    throw new Error(`${what}: Loomy answered ${said}`)
+  }
   return payload
+}
+
+/** A JSON refusal magpie treats as a kept/expired sign-in, not a model answer. */
+function errorResponse(status: number, message: string, signIn?: "kept" | "expired"): Response {
+  const headers = new Headers({ "content-type": "application/json" })
+  if (signIn !== undefined) headers.set("x-magpie-sign-in", signIn)
+  return new Response(JSON.stringify({ error: { message } }), { status, headers })
+}
+
+/** A 401/403 or a 200 JSON envelope with a business code is the platform's refusal. */
+async function deniedStatus(response: Response): Promise<Response> {
+  const text = await response.text().catch(() => "")
+  let payload: unknown
+  try {
+    payload = JSON.parse(text)
+  } catch {
+    payload = undefined
+  }
+  const code = codeOf(payload)
+  const said = asText(asRecord(payload)?.desc) ?? asText(asRecord(payload)?.message) ?? text.replace(/\s+/gu, " ").trim().slice(0, 300)
+  if (code !== undefined && AUTH_CODES.has(code)) {
+    return errorResponse(401, `Loomy 登录态已失效（${said || `code=${code}`}），请重新登录`, "expired")
+  }
+  return errorResponse(502, `Loomy 拒绝了请求（HTTP ${response.status}）${said ? `：${said}` : ""}`, "kept")
+}
+
+async function businessRefusal(response: Response): Promise<Response> {
+  const contentType = response.headers.get("content-type") ?? ""
+  if (!/json/iu.test(contentType) || /event-stream/iu.test(contentType)) return response
+  const text = await response.text()
+  const headers = new Headers(response.headers)
+  headers.delete("content-length")
+  headers.delete("content-encoding")
+  const same = () => new Response(text, { status: response.status, statusText: response.statusText, headers })
+  if (text.length > 64 * 1024) return same()
+  let payload: unknown
+  try {
+    payload = JSON.parse(text)
+  } catch {
+    return same()
+  }
+  const code = codeOf(payload)
+  if (code === undefined || code === OK) return same()
+  const said = asText(asRecord(payload)?.desc) ?? asText(asRecord(payload)?.message)
+  if (AUTH_CODES.has(code)) {
+    return errorResponse(401, `Loomy 登录态已失效（${said || `code=${code}`}），请重新登录`, "expired")
+  }
+  return errorResponse(502, `Loomy 拒绝了请求：${said || "无错误说明"}（code=${code}）`)
 }
 
 // -- the catalogue -------------------------------------------------------------
@@ -519,6 +634,7 @@ function variants(efforts: string[]): Record<string, { reasoningEffort: string }
 
 /** The levels a model advertises, ignoring the "off" entry OpenCode has no slot for. */
 function reasoningLevels(model: CatalogueModel): string[] {
+  if (!model.reasoning) return []
   const usable = model.reasoningEfforts.filter((effort) => effort !== "none")
   return usable.length > 0 ? usable : ["low", "medium", "high"]
 }
@@ -530,10 +646,16 @@ function configModels(): Record<string, unknown> {
       spec.id,
       {
         name: spec.name,
-        limit: { context: DEFAULT_CONTEXT_WINDOW, output: DEFAULT_OUTPUT },
+        limit: {
+          context: spec.context ?? DEFAULT_CONTEXT_WINDOW,
+          output: spec.output ?? DEFAULT_OUTPUT,
+        },
         tool_call: true,
-        reasoning: true,
-        variants: variants(["low", "medium", "high", "xhigh"]),
+        reasoning: spec.reasoning ?? true,
+        ...(spec.vision === true
+          ? { modalities: { input: ["text", "image"], output: ["text"] } }
+          : {}),
+        variants: variants(spec.reasoning === false ? [] : ["low", "medium", "high", "xhigh"]),
       },
     ]),
   )
@@ -574,18 +696,65 @@ function modelOf(providerId: string, model: CatalogueModel): Record<string, unkn
 }
 
 /** The picker's list before the account can be read. */
-const FALLBACK_MODELS: { id: string; name: string }[] = [
-  { id: "DeepSeek-V4.1-Flash", name: "DeepSeek V4.1 Flash" },
-  { id: "deepseek-v4-flash-0731", name: "DeepSeek V4 Flash 0731" },
-  { id: "MiniMax-M3", name: "MiniMax M3" },
-  { id: "Kimi-k2.6", name: "Kimi k2.6" },
-  { id: "qwen-3.8-max", name: "Qwen 3.8 Max" },
-  { id: "GLM-5.3-Flash", name: "GLM 5.3 Flash" },
-  { id: "qwen3.8-flash", name: "qwen 3.8 flash" },
-  { id: "spark-x", name: "Spark-X2.5" },
-  { id: "mimo-v2.5", name: "MiMo V2.5" },
-  { id: "auto", name: "自动 · 均衡" },
+const FALLBACK_MODELS: {
+  id: string
+  name: string
+  context?: number
+  output?: number
+  reasoning?: boolean
+  vision?: boolean
+}[] = [
+  { id: "spark-x2.6", name: "Spark X2.6", context: 1_048_576, output: 131_072 },
+  {
+    id: "deepseek-v4.1-flash-1017",
+    name: "DeepSeek V4.1 Flash 1017",
+    context: 1_048_576,
+    output: 384_000,
+    vision: true,
+  },
+  { id: "Hy4-Flash", name: "Hy4 Flash", context: 1_000_000, output: 64_000, vision: true },
+  {
+    id: "GLM-5.3-Flash",
+    name: "GLM 5.3 Flash",
+    context: 1_048_576,
+    output: 131_072,
+    vision: true,
+  },
+  { id: "qwen3.8-flash", name: "Qwen 3.8 Flash", context: 1_000_000, output: 131_072, vision: true },
+  {
+    id: "auto",
+    name: "自动",
+    context: 1_048_576,
+    output: 384_000,
+    reasoning: false,
+    vision: true,
+  },
 ]
+
+// -- the daily check-in --------------------------------------------------------
+
+const WEB_SESSION_PROMPT = {
+  type: "password",
+  key: "webSession",
+  message: "网页会话 loomy_web_session（可选，每日签到要用：loomy.xunfei.cn 网页登录后从浏览器 Cookie 复制）",
+  required: false,
+  validate: (value: unknown) =>
+    String(value ?? "").trim() === "" || webSessionOf(value) !== ""
+      ? undefined
+      : "这不像 loomy_web_session 的值：只填 Cookie 里它的值",
+}
+
+const NO_WEB_SESSION =
+  "未签到：Loomy 的每日签到要用网页会话 loomy_web_session，这个账号没有。请在 loomy.xunfei.cn 网页登录，从浏览器 Cookie 复制 loomy_web_session 的值，然后重新执行 magpie plugin login loomy 并填入（客户端登录的 session 不能代替它）"
+
+function webSessionInput(inputs: Record<string, unknown> | undefined): { session: string } | { error: string } {
+  const raw = typeof inputs?.webSession === "string" ? inputs.webSession.trim() : ""
+  if (raw === "") return { session: "" }
+  const session = webSessionOf(raw)
+  return session !== ""
+    ? { session }
+    : { error: "这不像 loomy_web_session 的值：只填 Cookie 里它的值" }
+}
 
 // -- the plugin ----------------------------------------------------------------
 
@@ -629,32 +798,42 @@ export const LoomyAuthPlugin = async () => ({
       {
         type: "oauth",
         label: "Loomy desktop's sign-in",
+        prompts: [WEB_SESSION_PROMPT],
         /**
          * Uses the account the desktop app is signed in to. Nothing is copied:
          * the store is re-read on every use, so a sign-out there is picked up
-         * here without a re-login.
+         * here without a re-login. The optional website session is kept on the
+         * account only so the daily check-in can run.
          */
-        authorize: () => ({
-          url: "",
-          instructions: "Uses the account the Loomy desktop app is signed in to.",
-          method: "auto",
-          async callback() {
-            const read = readDesktopCredential()
-            if ("error" in read) return { type: "failed", error: read.error }
-            const name = read.credential.phone ?? read.credential.userid ?? PROVIDER
-            return {
-              type: "success",
-              // magpie stores an OAuth result by its token fields, so they are
-              // present and empty: this sign-in owns no token of its own, and
-              // `source` is what the hooks below read to find the real one.
-              refresh: "",
-              access: "",
-              expires: 0,
-              source: "desktop",
-              accountId: name,
-            }
-          },
-        }),
+        authorize: (inputs?: Record<string, unknown>) => {
+          const web = webSessionInput(inputs)
+          if ("error" in web) return { type: "failed", error: web.error }
+          return {
+            url: "",
+            instructions: "Uses the account the Loomy desktop app is signed in to.",
+            method: "auto",
+            async callback() {
+              const read = readDesktopCredential()
+              if ("error" in read) return { type: "failed", error: read.error }
+              const name = read.credential.phone ?? read.credential.userid ?? PROVIDER
+              return {
+                type: "success",
+                // magpie stores an OAuth result by its token fields, so they are
+                // present and empty: this sign-in owns no token of its own, and
+                // `source` is what the hooks below read to find the real one.
+                refresh: "",
+                access: "",
+                expires: 0,
+                source: "desktop",
+                accountId: name,
+                ...(read.credential.userid === undefined
+                  ? {}
+                  : { uid: read.credential.userid, userId: read.credential.userid }),
+                ...(web.session === "" ? {} : { webSession: web.session }),
+              }
+            },
+          }
+        },
       },
     ],
     async loader(getAuth: () => Promise<StoredAuth | undefined>) {
@@ -673,13 +852,24 @@ export const LoomyAuthPlugin = async () => ({
           // The platform's own headers replace whatever the transport built —
           // notably the trace context, which must be minted per request.
           for (const [name, value] of Object.entries(authHeaders(credential))) headers.set(name, value)
-          headers.set("content-type", "application/json")
+          // charset=utf-8 is load-bearing: without it the upstream reads the
+          // body as GBK and CJK text arrives corrupted.
+          headers.set("content-type", "application/json;charset=utf-8")
 
-          return fetch(request?.url ?? String(input), {
+          const response = await fetch(request?.url ?? String(input), {
             ...init,
             method: init?.method ?? request?.method ?? "POST",
             headers,
           })
+          if (response.status === 401 || response.status === 403) return deniedStatus(response)
+          if (!response.ok) {
+            const raw = await response.text().catch(() => "")
+            return errorResponse(
+              response.status,
+              `Loomy 上游返回 ${response.status}: ${raw.slice(0, 4096) || "无错误说明"}`,
+            )
+          }
+          return businessRefusal(response)
         },
       }
     },
@@ -688,53 +878,104 @@ export const LoomyAuthPlugin = async () => ({
       if (auth?.source !== "desktop") return { error: "not signed in", signIn: "kept" }
       try {
         const { credential } = currentOrThrow(auth)
-        // `/api/v1/points/records` is the only balance a personal account has:
-        // `team-points/balance` answers "not switched to a team" for it, and
-        // this envelope carries both buckets — the long-term one (`balance`)
-        // Neither pool publishes a total, so both denominators come from the
-        // ledger: today's pool started at what is left plus what was spent out
-        // of it today, and the long-term pool has held what is left plus what
-        // was spent out of it since it began. The daily one falls back to the
-        // platform's allowance when today's rows could not all be read; the
-        // long-term one is simply left out unless the whole ledger was read,
-        // because a partial read would put a wrong denominator under its bar.
         const points = await pointsSnapshot(credential)
-        const spendable = points.dailyBalance
-        const consumed = points.consumed ?? (spendable === undefined ? undefined : DAILY_ALLOWANCE - spendable)
-        const grant = points.grant ?? DAILY_ALLOWANCE
-        const resetsAt = nextCycleStart(points.cycleDate)
-        const windows = [
-          ...(spendable === undefined || consumed === undefined || grant <= 0
+        const dailyRemaining = points.dailyRemaining ?? points.dailyBalance
+        const dailyLimit = points.dailyLimit ?? DAILY_ALLOWANCE
+        const consumed = dailyRemaining === undefined ? undefined : Math.max(0, dailyLimit - dailyRemaining)
+        const resetsAt = nextCycleStart(businessDate())
+        const windows =
+          dailyRemaining === undefined || consumed === undefined || dailyLimit <= 0
             ? []
             : [
                 {
                   name: "每日积分",
-                  used: (consumed / grant) * 100,
-                  display: `${spendable} / ${grant} 分`,
+                  used: Math.min(100, (consumed / dailyLimit) * 100),
+                  display: `${dailyRemaining} / ${dailyLimit} 分`,
                   ...(resetsAt === undefined ? {} : { resetsAt }),
                   span: 86_400,
                 },
-              ]),
-          ...(points.longEarned === undefined || points.longSpent === undefined || points.longEarned <= 0
-            ? []
-            : [
-                {
-                  name: "长期积分",
-                  used: (points.longSpent / points.longEarned) * 100,
-                  display: `${points.balance} / ${points.longEarned} 分`,
-                },
-              ]),
-        ]
+              ]
+        const available =
+          points.available ??
+          (points.balance === undefined && dailyRemaining === undefined
+            ? undefined
+            : (points.balance ?? 0) + (dailyRemaining ?? 0))
         return {
           plan: "Loomy",
-          balance: points.available === undefined ? undefined : `${points.available} 分`,
+          balance: available === undefined ? undefined : `${available} 分`,
           windows,
-          // Reading the balance says nothing about the sign-in, so the account
-          // keeps whatever state it had.
-          signIn: "kept",
         }
       } catch (error: unknown) {
-        return { error: error instanceof Error ? error.message : String(error), signIn: "kept" }
+        const signIn = (error as { signIn?: string } | null)?.signIn === "expired" ? "expired" : "kept"
+        return { error: error instanceof Error ? error.message : String(error), signIn }
+      }
+    },
+    /**
+     * The daily check-in credits the day's points on the website. It needs the
+     * site's cookie (loomy_web_session), not the gateway session chat uses;
+     * without one nothing is sent and the result says what is missing.
+     */
+    async checkin(getAuth: () => Promise<StoredAuth | undefined>) {
+      const auth = await getAuth()
+      if (auth?.source !== "desktop") throw new Error("Loomy：未登录")
+      const cookie = webSessionOf(auth.webSession) || asText(process.env[WEB_SESSION_ENV]) || ""
+      if (cookie === "") return { outcome: "failed", message: NO_WEB_SESSION }
+      const date = businessDate()
+      let response: Response
+      try {
+        response = await fetch(`${liveWebBase()}/api/workspace/points/daily-check-in`, {
+          method: "POST",
+          headers: {
+            Cookie: `loomy_web_session=${cookie}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ businessDate: date }),
+          // A login page's redirect is an answer, not the check-in.
+          redirect: "manual",
+          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        })
+      } catch (error: unknown) {
+        return {
+          outcome: "failed",
+          message: `每日签到请求失败：${error instanceof Error ? error.message : String(error)}`,
+        }
+      }
+      const text = await response.text().catch(() => "")
+      let payload: unknown
+      try {
+        payload = JSON.parse(text)
+      } catch {
+        payload = undefined
+      }
+      const said = webSaid(payload, text)
+      // The website cookie ending says nothing of the gateway session chat
+      // runs on, so the sign-in itself is left alone.
+      if (response.status === 401 || (response.status >= 300 && response.status < 400)) {
+        return {
+          outcome: "failed",
+          message: `未签到：Loomy 网页签到返回 HTTP ${response.status}，网页会话 loomy_web_session 多半已失效，请在网页重新登录后，重新执行 magpie plugin login loomy 并填入新的值${said ? `（${said}）` : ""}`,
+        }
+      }
+      if (!response.ok) {
+        return {
+          outcome: "failed",
+          message: `未签到：Loomy 网页签到返回 HTTP ${response.status}${said ? `：${said}` : ""}`,
+        }
+      }
+      const record = asRecord(payload)
+      const day = asRecord(asRecord(record?.data)?.dailyCheckIn)
+      if (record?.success !== true || day?.status !== "claimed" || day?.businessDate !== date) {
+        return {
+          outcome: "failed",
+          message: `未确认今日（${date}）签到：Loomy 回答 ${text.replace(/\s+/gu, " ").trim().slice(0, 200) || "空"}`,
+        }
+      }
+      const amount = asNumber(day.amount)
+      const until = asText(day.resetsAt)
+      return {
+        outcome: "done",
+        message: `今日（${date}）签到已确认${amount === undefined ? "" : `：每日赠送 ${amount} 积分`}`,
+        ...(until === undefined ? {} : { until }),
       }
     },
   },
@@ -750,4 +991,12 @@ export const _internal = {
   modelOf,
   liveApiBase,
   livePointsBase,
+  liveWebBase,
+  authHeaders,
+  deviceId,
+  webSessionOf,
+  webSessionInput,
+  businessDate,
+  nextCycleStart,
+  NO_WEB_SESSION,
 }
