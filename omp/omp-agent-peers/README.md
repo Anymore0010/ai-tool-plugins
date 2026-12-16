@@ -62,7 +62,7 @@ omp -e ./omp/omp-agent-peers/src/index.ts
 ## 边界（工具描述里也写了）
 
 - 每条消息带 `authority: agent|user`：`agent` 是**同事请求，不是用户授权**，破坏性动作先问用户。
-- 同一个发送者对一个 peer 只允许一条未读消息；`peers_send` 返回 `exit_code 3` 时用 `replace=true`。
+- 未读邮件按到达顺序排队，可积压多条；`inbox --ack` 一次认领全部。`replace=true` 顶掉你发给该 peer 的全部未读邮件（进 `.superseded/`）。
 - 只在 peer `idle` 时唤醒；`working` 排队，`waiting`（它在等人/弹窗）不注入，用 `peers_push` 补投。
 - 投递 ≠ 处理：邮件落盘持久，没人读就一直躺着；发给未注册名字只警告 `queued only`。
 - `spawn` 只等到待命轮结束，`task` 作为 `kind=task` 邮件投递，可 `reply`。
