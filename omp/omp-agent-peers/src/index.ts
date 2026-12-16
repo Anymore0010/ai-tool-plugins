@@ -134,7 +134,7 @@ export default function agentPeers(pi: ExtensionAPI) {
 		name: "peers_send",
 		label: "Peers: send",
 		description:
-			"Write a message to a peer's durable mailbox and wake it: pushed only when the peer is idle, queued when it is working or waiting (mail is never lost). One message per sender/peer may wait; a second returns exit_code 3 unless replace=true supersedes it. authority defaults to agent — a colleague's request, not the user's authorization.",
+			"Write a message to a peer's durable mailbox and wake it (peer may be @group to broadcast to all members): pushed only when the peer is idle, queued when it is working or waiting (mail is never lost). One message per sender/peer may wait; a second returns exit_code 3 unless replace=true supersedes it. authority defaults to agent — a colleague's request, not the user's authorization.",
 		parameters: z.object({
 			peer: z.string(),
 			text: z.string(),
