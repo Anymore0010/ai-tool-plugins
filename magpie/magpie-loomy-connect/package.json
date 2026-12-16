@@ -1,7 +1,7 @@
 {
   "name": "magpie-loomy-connect",
-  "version": "0.2.0",
-  "description": "magpie provider plugin for Loomy: reuses the desktop app's sign-in, no API key needed.",
+  "version": "0.3.0",
+  "description": "magpie provider plugin for Loomy: reads the desktop app's sign-in or signs in through the browser, no API key needed.",
   "type": "module",
   "main": "./index.ts",
   "files": [

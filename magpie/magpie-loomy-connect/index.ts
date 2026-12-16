@@ -25,7 +25,7 @@
  * own state to `C:\Users\Public\Loomy\<sha256(用户名)前 12 位>\`.
  */
 
-import { createHash, randomUUID } from "node:crypto"
+import { createHash, randomBytes, randomUUID } from "node:crypto"
 import { existsSync, readFileSync } from "node:fs"
 import { homedir, userInfo } from "node:os"
 import { join } from "node:path"
@@ -38,8 +38,11 @@ const NPM = "@ai-sdk/openai-compatible"
 const DEFAULT_API_BASE = "https://loomyad.xunfei.cn/api/v1"
 /** Points/account service, where the balance lives. */
 const DEFAULT_POINTS_BASE = "https://loomyad.xunfei.cn"
-/** The website that owns the daily check-in. */
+/** The website that owns browser sign-in and the daily check-in. */
 const DEFAULT_WEB_BASE = "https://loomy.xunfei.cn"
+/** The callback the Loomy desktop client registers for website sign-in. */
+const DESKTOP_CALLBACK = "loomy-desktop://auth/callback"
+const DESKTOP_CLIENT_ID = "loomy-desktop"
 /** Product version the platform expects in the version header. */
 const PRODUCT_VERSION = "1.3.0"
 /** Loomy 2.0 client identity, sent on model requests. */
@@ -63,6 +66,10 @@ const POINTS_BASE_ENV = "LOOMY_POINTS_BASE"
 const WEB_BASE_ENV = "LOOMY_WEB_BASE"
 /** Supplies loomy_web_session without storing it on the account. */
 const WEB_SESSION_ENV = "LOOMY_WEB_SESSION"
+/** The session lifetime the client asks for at sign-in (14 days). */
+const SESSION_TTL_MS = 14 * 86_400_000
+/** Callback parameter shape (base64url/opaque token). */
+const DESKTOP_TOKEN_PATTERN = /^[A-Za-z0-9_-]{1,256}$/u
 
 /** The store's file name inside `<root>/userData`. */
 const SESSION_STORE = "auth-session.json"
@@ -94,6 +101,14 @@ interface StoredAuth {
   type?: string
   source?: string
   accountId?: string
+  /** Gateway session for website sign-ins (renewable via webSession). */
+  access?: string
+  expires?: number
+  /** Model gateway session expiry; magpie's own `expires` stays 0 for cookie auth. */
+  sessionExpiresAt?: number
+  signedInAt?: number
+  uid?: string
+  userId?: string
   /** The website's loomy_web_session cookie, for the daily check-in. */
   webSession?: string
 }
@@ -184,6 +199,245 @@ function codeOf(payload: unknown): string | undefined {
   return asText(asRecord(payload)?.code)
 }
 
+/** A business message out of the account/gateway envelope. */
+function messageOf(payload: unknown): string | undefined {
+  const record = asRecord(payload)
+  return asText(record?.desc) ?? asText(record?.message)
+}
+
+/** Parse the website callback URL the page hands back for a desktop/browser sign-in. */
+function parseDesktopCallback(raw: unknown): { code: string; state: string; requestId: string } | undefined {
+  const text = asText(raw)
+  if (text === undefined || text.length > 2048 || !text.startsWith(`${DESKTOP_CALLBACK}?`)) return undefined
+  let url: URL
+  try {
+    url = new URL(text)
+  } catch {
+    return undefined
+  }
+  if (
+    url.protocol !== "loomy-desktop:" ||
+    url.hostname !== "auth" ||
+    url.pathname !== "/callback" ||
+    url.username !== "" ||
+    url.password !== "" ||
+    url.port !== "" ||
+    url.hash !== ""
+  ) {
+    return undefined
+  }
+  if ([...url.searchParams.keys()].sort().join(",") !== "code,request_id,state") return undefined
+  const code = url.searchParams.get("code") ?? ""
+  const state = url.searchParams.get("state") ?? ""
+  const requestId = url.searchParams.get("request_id") ?? ""
+  if (![code, state, requestId].every((value) => DESKTOP_TOKEN_PATTERN.test(value))) return undefined
+  return { code, state, requestId }
+}
+
+/** Cookies set by the website login token response. */
+function desktopCookies(response: Response): Record<string, string> {
+  const raw = typeof response.headers.getSetCookie === "function" ? response.headers.getSetCookie() : []
+  const cookies: Record<string, string> = {}
+  for (const entry of raw) {
+    const pair = (entry.split(";", 1)[0] ?? "").trim()
+    const split = pair.indexOf("=")
+    if (split <= 0) continue
+    const name = pair.slice(0, split).trim()
+    const value = pair.slice(split + 1).trim()
+    if (name !== "") cookies[name] = value
+  }
+  return cookies
+}
+
+/**
+ * One call on the website's desktop sign-in API, with the desktop client
+ * identity and optional captured session cookies.
+ */
+async function webLoginRequest(
+  pathname: string,
+  options: { body?: unknown; cookie?: string } = {},
+): Promise<{ record: Record<string, unknown>; response: Response }> {
+  const method = options.body === undefined ? "GET" : "POST"
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+    "X-Loomy-Client": `loomy-desktop/${CLIENT_VERSION}`,
+  }
+  if (options.cookie !== undefined && options.cookie !== "") headers.Cookie = options.cookie
+  if (options.body !== undefined) {
+    headers["Content-Type"] = "application/json"
+    headers.Origin = liveWebBase()
+    if (pathname.startsWith("/api/auth/desktop/")) headers.Referer = `${liveWebBase()}/auth/desktop/authorize`
+  }
+  const response = await fetch(`${liveWebBase()}${pathname}`, {
+    method,
+    headers,
+    ...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }),
+    redirect: "error",
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  })
+  const text = await response.text().catch(() => "")
+  const record = asRecord(safeParse(text))
+  if (!response.ok || record?.success !== true) {
+    const said = asText(record?.error) ?? messageOf(record) ?? asText(record?.code)
+    throw Object.assign(new Error(`Loomy 网站登录接口返回 HTTP ${response.status}${said === undefined ? "" : `：${said}`}`), {
+      status: response.status,
+      code: asText(record?.code),
+    })
+  }
+  return { record: record ?? {}, response }
+}
+
+interface BrowserLoginFlow {
+  requestId: string
+  verifier: string
+  state: string
+  authorizeUrl: string
+}
+
+/** Start the same PKCE website login a Loomy desktop client starts. */
+async function startBrowserLogin(): Promise<BrowserLoginFlow> {
+  const verifier = randomBytes(32).toString("base64url")
+  const state = randomBytes(32).toString("base64url")
+  const codeChallenge = createHash("sha256").update(verifier).digest("base64url")
+  const creation = {
+    clientId: DESKTOP_CLIENT_ID,
+    redirectUri: DESKTOP_CALLBACK,
+    state,
+    codeChallenge,
+    codeChallengeMethod: "S256",
+    deviceEvidence: { version: 1 },
+  }
+  let record: Record<string, unknown>
+  try {
+    record = (await webLoginRequest("/api/auth/desktop/requests", { body: creation })).record
+  } catch (error: unknown) {
+    const failure = error as { code?: string; status?: number } | null
+    if (failure?.code !== "INVALID_REQUEST" || failure?.status !== 400) throw error
+    const { deviceEvidence: _capability, ...legacy } = creation
+    record = (await webLoginRequest("/api/auth/desktop/requests", { body: legacy })).record
+  }
+  const data = asRecord(record.data)
+  const requestId = asText(data?.requestId)
+  const authorizeUrl = asText(data?.authorizeUrl)
+  if (requestId === undefined || authorizeUrl === undefined) {
+    throw new Error("Loomy 网站登录响应无效：缺少 requestId 或 authorizeUrl")
+  }
+  try {
+    const url = new URL(authorizeUrl)
+    const base = new URL(liveWebBase())
+    const authorizePath = `${base.pathname.replace(/\/+$/u, "")}/auth/desktop/authorize`
+    if (
+      url.origin !== base.origin ||
+      url.pathname !== authorizePath ||
+      url.username !== "" ||
+      url.password !== "" ||
+      url.hash !== "" ||
+      [...url.searchParams.keys()].join(",") !== "request_id" ||
+      url.searchParams.get("request_id") !== requestId
+    ) {
+      throw new Error()
+    }
+  } catch {
+    throw new Error("Loomy 网站登录响应无效：authorizeUrl 不符合预期")
+  }
+  return { requestId, verifier, state, authorizeUrl }
+}
+
+/** Exchange the website cookie for a fresh model gateway session. */
+async function modelSessionWithCookie(cookieHeader: string): Promise<{ session: string; userId?: string; expires: number }> {
+  const { record } = await webLoginRequest("/api/workspace/auth/model-session", {
+    body: {},
+    cookie: cookieHeader,
+  })
+  const data = asRecord(record.data)
+  const session = asText(data?.session)
+  if (session === undefined || /[\r\n]/u.test(session)) throw new Error("Loomy 模型服务未返回会话")
+  const now = Date.now()
+  const expiresRaw = asNumber(data?.expiresAt)
+  const userId = asText(data?.userId)
+  return {
+    session,
+    ...(userId === undefined ? {} : { userId }),
+    expires: expiresRaw !== undefined && expiresRaw > now ? expiresRaw : now + SESSION_TTL_MS,
+  }
+}
+
+async function renewWebSession(webSession: string): Promise<{ session: string; expires: number }> {
+  try {
+    const renewed = await modelSessionWithCookie(`loomy_web_session=${webSession}`)
+    return { session: renewed.session, expires: renewed.expires }
+  } catch (error: unknown) {
+    const failure = error as { status?: number; code?: string } | null
+    if (failure?.status === 401 || failure?.status === 403 || failure?.code === "UNAUTHENTICATED") {
+      throw lapsedError("Loomy 网页会话已失效，请重新登录")
+    }
+    throw error
+  }
+}
+
+/** Exchange the page's callback credential for a website cookie and model gateway session. */
+async function completeBrowserLogin(flow: BrowserLoginFlow, raw: unknown) {
+  const callback = parseDesktopCallback(raw)
+  if (callback === undefined) {
+    throw new Error("登录凭证无效：请复制页面上的「登录凭证」（loomy-desktop://auth/callback?...）再粘贴")
+  }
+  if (callback.state !== flow.state || callback.requestId !== flow.requestId) {
+    throw new Error("登录凭证与本次登录请求不匹配，请重新发起登录")
+  }
+  const { record: tokenRecord, response: tokenResponse } = await webLoginRequest("/api/auth/desktop/token", {
+    body: {
+      requestId: flow.requestId,
+      code: callback.code,
+      codeVerifier: flow.verifier,
+      clientId: DESKTOP_CLIENT_ID,
+      redirectUri: DESKTOP_CALLBACK,
+    },
+  })
+  const tokenData = asRecord(tokenRecord.data)
+  const tokenType = asText(tokenData?.credentialType)
+  const tokenUserId = asText(tokenData?.userId)
+  if (tokenType !== "website_cookie" || tokenUserId === undefined) throw new Error("Loomy 网站登录凭证无效")
+  const cookies = desktopCookies(tokenResponse)
+  const webSession = cookies["loomy_web_session"] ?? ""
+  if (webSession === "") throw new Error("Loomy 网站登录成功但未返回 loomy_web_session 会话")
+  const cookieHeader = Object.entries(cookies)
+    .map(([name, value]) => `${name}=${value}`)
+    .join("; ")
+  const { record: meRecord } = await webLoginRequest("/api/auth/me", { cookie: cookieHeader })
+  const me = asRecord(meRecord.data)
+  const userId = asText(me?.userId)
+  if (userId === undefined || userId !== tokenUserId) throw new Error("Loomy 网站登录身份验证失败，请重新登录")
+  const tokenPhone = asText(tokenData?.phone)
+  const mePhone = asText(me?.phone)
+  if (tokenPhone !== undefined && mePhone !== undefined && tokenPhone !== mePhone) {
+    throw new Error("Loomy 网站登录手机号验证失败，请重新登录")
+  }
+  const sessionData = await modelSessionWithCookie(cookieHeader)
+  if (sessionData.userId !== undefined && sessionData.userId !== userId) {
+    throw new Error("Loomy 模型会话与登录账号不一致，请重新登录")
+  }
+  const now = Date.now()
+  const session = sessionData.session
+  const sessionExpiresAt = sessionData.expires
+  const phone = mePhone ?? tokenPhone
+  return {
+    type: "success",
+    refresh: "",
+    access: session,
+    // The website cookie is the long-lived credential; this plugin host
+    // renews the short model session itself, so magpie should not treat the
+    // account as signed out when the model session's expiresAt passes.
+    expires: 0,
+    sessionExpiresAt,
+    signedInAt: now,
+    accountId: phone ?? `Loomy ${userId.slice(-6)}`,
+    uid: userId,
+    userId,
+    source: "web",
+    webSession,
+  }
+}
+
 /** A web refusal's code/message, or the start of its body. */
 function webSaid(payload: unknown, text: string): string {
   const record = asRecord(payload)
@@ -259,12 +513,45 @@ function readDesktopCredential(): { credential: Credential; source: string } | {
   return { error: "Loomy desktop isn't signed in" }
 }
 
-/** The credential the hooks work from, or a thrown reason there is none. */
-function currentOrThrow(auth: StoredAuth): { credential: Credential; source: string } {
-  if (auth.source !== "desktop") throw new Error("Loomy isn't signed in")
-  const read = readDesktopCredential()
-  if ("error" in read) throw new Error(read.error)
-  return read
+/** Fresh model sessions renewed within this plugin host, keyed by website cookie digest. */
+const renewedWebSessions = new Map<string, { session: string; expires: number }>()
+
+/**
+ * The credential the hooks work from, or a thrown reason there is none.
+ * Desktop sign-ins are re-read from the app; website sign-ins use their
+ * stored gateway session and renew it with loomy_web_session before expiry.
+ */
+async function credentialFor(auth: StoredAuth): Promise<{ credential: Credential; source: string }> {
+  if (auth.source === "desktop") {
+    const read = readDesktopCredential()
+    if ("error" in read) throw new Error(read.error)
+    return read
+  }
+  const stored = asText(auth.access)
+  const webSession = webSessionOf(auth.webSession)
+  const cacheKey = webSession === "" ? "" : createHash("sha256").update(webSession).digest("hex")
+  const cached = cacheKey === "" ? undefined : renewedWebSessions.get(cacheKey)
+  let session = cached?.session ?? stored
+  const expiry = cached?.expires ?? asNumber(auth.sessionExpiresAt) ?? asNumber(auth.expires) ?? 0
+  if (webSession !== "" && expiry > 0 && expiry <= Date.now() + 60_000) {
+    try {
+      const renewed = await renewWebSession(webSession)
+      session = renewed.session
+      renewedWebSessions.set(cacheKey, renewed)
+    } catch (error: unknown) {
+      if (session === undefined) throw error
+    }
+  }
+  if (session === undefined) throw new Error("Loomy isn't signed in")
+  const userId = asText(auth.userId) ?? asText(auth.uid)
+  return {
+    credential: {
+      session,
+      ...(userId === undefined ? {} : { userid: userId }),
+      ...(asText(auth.accountId) === undefined ? {} : { phone: asText(auth.accountId) }),
+    },
+    source: `token:${auth.source ?? "web"}`,
+  }
 }
 
 // -- the platform --------------------------------------------------------------
@@ -782,9 +1069,9 @@ export const LoomyAuthPlugin = async () => ({
     async models(provider: Record<string, unknown>, input?: { auth?: StoredAuth }) {
       const declared = (provider.models ?? {}) as Record<string, unknown>
       const auth = input?.auth
-      if (auth?.source !== "desktop") return declared
+      if (auth === undefined) return declared
       try {
-        const { credential } = currentOrThrow(auth)
+        const { credential } = await credentialFor(auth)
         const models = await catalogueFor(credential)
         return Object.fromEntries(models.map((model) => [model.id, modelOf(PROVIDER, model)]))
       } catch {
@@ -797,7 +1084,7 @@ export const LoomyAuthPlugin = async () => ({
     methods: [
       {
         type: "oauth",
-        label: "Loomy desktop's sign-in",
+        label: "Loomy desktop's sign-in（读取本地凭据）",
         prompts: [WEB_SESSION_PROMPT],
         /**
          * Uses the account the desktop app is signed in to. Nothing is copied:
@@ -835,17 +1122,48 @@ export const LoomyAuthPlugin = async () => ({
           }
         },
       },
+      {
+        type: "oauth",
+        label: "Loomy 网页登录（浏览器，无需安装客户端）",
+        /**
+         * Runs the same PKCE website sign-in Loomy's desktop client uses.
+         * The page redirects to the desktop callback scheme; when no client
+         * takes it, the page offers "复制登录凭证" and the pasted callback is
+         * exchanged for the website cookie and model gateway session.
+         */
+        authorize: async () => {
+          try {
+            const flow = await startBrowserLogin()
+            return {
+              url: flow.authorizeUrl,
+              instructions:
+                "在打开的 Loomy 网页完成登录（短信或微信）；登录后若页面提示打开客户端，请点击「没有响应？点击复制登录凭证」，把复制的 loomy-desktop://auth/callback?... 整段粘贴到下一步。",
+              method: "code",
+              async callback(raw: unknown) {
+                try {
+                  return await completeBrowserLogin(flow, raw)
+                } catch (error: unknown) {
+                  return { type: "failed", error: error instanceof Error ? error.message : String(error) }
+                }
+              },
+            }
+          } catch (error: unknown) {
+            return { type: "failed", error: error instanceof Error ? error.message : String(error) }
+          }
+        },
+      },
     ],
     async loader(getAuth: () => Promise<StoredAuth | undefined>) {
       const initial = await getAuth()
-      if (initial?.source !== "desktop") return {}
+      if (initial === undefined) return {}
       return {
         async fetch(input: Request | URL | string, init?: RequestInit): Promise<Response> {
-          // The token is the desktop app's, so it is re-read per request: the
-          // app owns it and can drop it between two calls.
+          // A desktop sign-in's token is re-read per request: the app owns it
+          // and can drop it between two calls. SMS/pasted sessions use the
+          // stored access token instead.
           const auth = await getAuth()
-          if (auth?.source !== "desktop") throw new Error("Loomy isn't signed in")
-          const { credential } = currentOrThrow(auth)
+          if (auth === undefined) throw new Error("Loomy isn't signed in")
+          const { credential } = await credentialFor(auth)
 
           const request = input instanceof Request ? input : undefined
           const headers = new Headers(init?.headers ?? request?.headers)
@@ -875,9 +1193,9 @@ export const LoomyAuthPlugin = async () => ({
     },
     async usage(getAuth: () => Promise<StoredAuth | undefined>) {
       const auth = await getAuth()
-      if (auth?.source !== "desktop") return { error: "not signed in", signIn: "kept" }
+      if (auth === undefined) return { error: "not signed in", signIn: "kept" }
       try {
-        const { credential } = currentOrThrow(auth)
+        const { credential } = await credentialFor(auth)
         const points = await pointsSnapshot(credential)
         const dailyRemaining = points.dailyRemaining ?? points.dailyBalance
         const dailyLimit = points.dailyLimit ?? DAILY_ALLOWANCE
@@ -917,7 +1235,7 @@ export const LoomyAuthPlugin = async () => ({
      */
     async checkin(getAuth: () => Promise<StoredAuth | undefined>) {
       const auth = await getAuth()
-      if (auth?.source !== "desktop") throw new Error("Loomy：未登录")
+      if (auth === undefined) throw new Error("Loomy：未登录")
       const cookie = webSessionOf(auth.webSession) || asText(process.env[WEB_SESSION_ENV]) || ""
       if (cookie === "") return { outcome: "failed", message: NO_WEB_SESSION }
       const date = businessDate()
@@ -998,5 +1316,11 @@ export const _internal = {
   webSessionInput,
   businessDate,
   nextCycleStart,
+  parseDesktopCallback,
+  webLoginRequest,
+  startBrowserLogin,
+  completeBrowserLogin,
+  credentialFor,
+  renewWebSession,
   NO_WEB_SESSION,
 }
