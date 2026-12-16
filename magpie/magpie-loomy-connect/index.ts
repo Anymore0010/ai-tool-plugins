@@ -515,6 +515,8 @@ function readDesktopCredential(): { credential: Credential; source: string } | {
 
 /** Fresh model sessions renewed within this plugin host, keyed by website cookie digest. */
 const renewedWebSessions = new Map<string, { session: string; expires: number }>()
+/** Short backoff after a failed renewal, so a stale cookie doesn't hammer model-session. */
+const renewBackoffUntil = new Map<string, number>()
 
 /**
  * The credential the hooks work from, or a thrown reason there is none.
@@ -534,12 +536,17 @@ async function credentialFor(auth: StoredAuth): Promise<{ credential: Credential
   let session = cached?.session ?? stored
   const expiry = cached?.expires ?? asNumber(auth.sessionExpiresAt) ?? asNumber(auth.expires) ?? 0
   if (webSession !== "" && expiry > 0 && expiry <= Date.now() + 60_000) {
-    try {
-      const renewed = await renewWebSession(webSession)
-      session = renewed.session
-      renewedWebSessions.set(cacheKey, renewed)
-    } catch (error: unknown) {
-      if (session === undefined) throw error
+    const backoff = cacheKey === "" ? 0 : (renewBackoffUntil.get(cacheKey) ?? 0)
+    if (backoff <= Date.now()) {
+      try {
+        const renewed = await renewWebSession(webSession)
+        session = renewed.session
+        renewedWebSessions.set(cacheKey, renewed)
+        if (cacheKey !== "") renewBackoffUntil.delete(cacheKey)
+      } catch (error: unknown) {
+        if (session === undefined) throw error
+        if (cacheKey !== "") renewBackoffUntil.set(cacheKey, Date.now() + 30_000)
+      }
     }
   }
   if (session === undefined) throw new Error("Loomy isn't signed in")
