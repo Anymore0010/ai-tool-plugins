@@ -2,7 +2,12 @@
 
 把 **iKooky（WingWork）账号**接入 [magpie](https://usemagpie.ai/)，**零配置** —— 复用桌面应用自身的登录态，你无需在 magpie 里再登录一次，也不需要 API Key，**不依赖 omp**。
 
-模型以 `wingwork/<id>` 出现（例如 `wingwork/ds-v4.1-flash`、`wingwork/snt-5.5`、`wingwork/os-5.5`、`wingwork/km-k3`），与其它供应商一样可供所有 agent 使用。
+模型以 `wingwork/<id>` 出现。账号的**两个免费模型**是：
+
+- `wingwork/deepseek-v41-flash` —— DeepSeek V4.1 Flash（免费）
+- `wingwork/spark-x2.6` —— Spark X2.6（免费）
+
+其余付费模型（`wingwork/claude-sonnet-5-5`、`wingwork/claude-opus-5-5`、`wingwork/qwen3.8-flash`、`wingwork/kimi-k3` 等）在账号有额度时同样可用。模型列表来自账号自己的 `provider-config` 名册，不是硬编码。
 
 > ⚠️ 仅供个人研究/学习用途 —— 驱动的是**你自己的** iKooky 账号，仅在本机运行。与科大讯飞 / iFlytek / Kooky / WingWork 无任何关联；请遵守相应服务条款。
 
@@ -10,71 +15,58 @@
 
 WingWork 桌面端把模型请求发往 One 平台网关上的一个 **Anthropic Messages 兼容面**，并用一个 `sk-…` 令牌鉴权。那个令牌**不落盘**：桌面端每次启动时用渲染进程里的**账号 JWT** 去换取它。本插件做同样的事，只是跑在 magpie 自己的插件宿主里：
 
-1. **读账号 JWT** —— 从桌面端 Chromium 的 LevelDB `Local Storage` 里读出 `super-assistant-userInfo.access_token`（Windows：`%APPDATA%\Kooky\Local Storage\leveldb`）。文件**只读**。
-2. **换取令牌与名册** —— `GET {origin}/kooky-api/api/client/v3/cli/config`，带 `Authorization: Bearer <账号 JWT>`；响应里的 `ANTHROPIC_AUTH_TOKEN` 是推理用的 `sk-…` 令牌，`ANTHROPIC_BASE_URL` 是推理入口，`models[]` 是账号自己的模型名册。令牌**只驻留内存**。
-3. **按 Anthropic 协议直连** —— magpie 用 `@ai-sdk/anthropic` 与网关对话，基址取换取结果；没有协议翻译。
-4. **补齐思考协议** —— 网关的 Claude 5.5 一代模型**拒绝** `thinking.type: "enabled"`（400），要的是自适应线格式（`thinking.type: "adaptive"` + `output_config.effort`）；旧一代两种都收。loader 按家族改写这一处，其余请求原样透传。
+1. **读账号 JWT 与租户** —— 从桌面端 Chromium 的 LevelDB `Local Storage` 里读出 `super-assistant-userInfo.access_token` 和 `kooky-user-info.tenantScopes[0].tenantId`（Windows：`%APPDATA%\Kooky\Local Storage\leveldb`）。文件**只读**。
+2. **换取令牌与名册** —— `/kooky-api` 面要求请求带租户头 `tid`，不带就回 `401 Token tid required`。插件先 `GET {origin}/kooky-api/api/client/v3/cli/config`（失败再试 v2），带 `Authorization: Bearer <账号 JWT>` 和 `tid: <tenantId>`；响应里的 `ANTHROPIC_AUTH_TOKEN` 是推理用的 `sk-…` 令牌。随后读 `provider-config` 拿账号的两个渠道名册（`kc-oc` 是首选，含两个免费模型及其 `supports_thinking` / `supports_vision` 标记）。令牌**只驻留内存**。
+3. **按 Anthropic 协议直连** —— 两个渠道的推理面都是 `{origin}/api/llm/console/chat/v1/messages`，magpie 用 `@ai-sdk/anthropic` 直连；没有协议翻译。loader 负责把 transport 可能拼出的 `/console/chat/messages` 纠正为 `/console/chat/v1/messages`。
+4. **补齐思考协议** —— 网关的 Claude 5.5 一代模型**拒绝** `thinking.type: "enabled"`（400），要的是自适应线格式（`thinking.type: "adaptive"` + `output_config.effort`）；免费 DeepSeek 不开推理，Spark X2.6 两套线格式都收。loader 按家族改写这一处，其余请求原样透传。
 5. **失效自愈** —— 上游返回 401/403 时丢弃内存令牌、重新换取一次并重放该请求。
 
 插件发出的每个请求都带 `User-Agent: WingWork`：One 平台的 `/kooky-api/*` 面对**明显的脚本客户端 UA**（`curl/…`、`Python-urllib`）返回 HTML 403 拦截页，与令牌无关。
 
-## ⚠️ 当前上游状态：网关要求令牌带 `tid`（暂不可用）
+## 认证：租户头 `tid`
 
-实测（2026-10-15）：本机桌面端 `Local Storage` 里保存的账号 JWT（签发于 2026-06-30）在换取令牌时被网关拒绝：
+`/kooky-api` 的每一行都按租户限定；不带租户时网关回 `401 {"detail":"Token tid required"}`，这是**请求缺 `tid` 头**，不是令牌失效。桌面端自己的旧版调用只发 `Authorization`，所以会出现「桌面端已登录、插件却报 401」的假象。
 
-```
-GET https://one.iflytek.com/kooky-api/api/client/v3/cli/config
-  Authorization: Bearer <账号 JWT>
-→ 401 {"detail":"Token tid required"}
-```
+插件的做法：
 
-已排除的可能：`token` / `bk_token` / `tid` / `X-Tenant-Id` / `tenantId` / `domain` / `clientType` 等请求头组合**都不能**满足它（逐一实测），且桌面端自己的 `cli/config` 调用只发 `Authorization: Bearer`。也就是说 **`tid` 是令牌本身必须携带的声明**，而现存令牌没有该声明。
+- 从 `kooky-user-info` 的 `tenantScopes[0].tenantId` 读出账号租户（读不到时用默认租户 `1`）；
+- `cli/config`、`provider-config`、额度查询都带 `tid: <tenantId>`，并保留 `Authorization: Bearer <账号 JWT>`。
 
-补充实测（同日）：**整个 `/kooky-api` 面都这样** —— `/kooky-api/api/models`、`/kooky-api/api/client/v1/ai-tool-platform` 等一律 `401 Token tid required`，加 `?tid=…` 查询参数同样无效；另一条 `client-config` 面则要 SSO cookie（`未提供 SSO token`）。
+免费模型不需要额度，实测（2026-11-30）用同一份账号 JWT 换取到的 `sk-…` 令牌即可直连：
 
-**这对额度显示的影响**：WingWork 的月度额度（每月 $20）只能从这些面读，因此**当前无法显示额度**。本插件的 `usage` 钩子会在能读到时给出额度窗口，现在会返回一条明确的错误说明而不是空白。等桌面端重新登录、`/kooky-api` 面恢复后即可用。
+| 模型 id | 显示名 | 额度 |
+| --- | --- | --- |
+| `deepseek-v41-flash` | DeepSeek V4.1 Flash（免费） | 免费，`credit=0/0` |
+| `spark-x2.6` | Spark X2.6（免费） | 免费 |
 
-这**不是本插件引入的问题**：本仓库的 omp 插件 [`omp-wingwork-connect`](../../omp/omp-wingwork-connect) 现在报同样的错（它会把网关的原话带回给 omp）。
+付费模型在额度为 $0 时由上游回 `403 用户额度不足`，这是账号额度状态，不是插件故障。
 
-### 顺带修好的一件事：令牌读取
+## 额度
 
-排查期间发现桌面端把 `Local Storage` 压缩成了 `.ldb` 表文件（15:43 发生一次 compaction），旧的读取器只认未压缩的写前日志，于是**读不到令牌**。现在两个插件都按 LevelDB 表格式解析（footer → index block → data block，含 Snappy 解压），实测已能从压缩后的 `000003.ldb` 读出 866 字符的账号 JWT。
-
-**修复方式**：在 iKooky（WingWork）桌面端**重新登录一次**（让桌面端重新签发一份带 `tid` 的令牌），然后：
-
-```bash
-magpie plugin login wingwork      # 不需要重新登录 magpie，只是重新读取桌面端登录态
-magpie provider test wingwork
-```
-
-如果重新登录后仍然报 `Token tid required`，说明新令牌同样不带该声明，那就是客户端版本落后于服务端——需要等桌面端更新。
-
-## 额度（每月额度）
-
-WingWork 的额度是**每月 $20 一档**（`quota.total`），桌面端设置页读的是：
+额度仍从同一个 `provider-config` 面读：
 
 ```
 GET {origin}/kooky-api/api/client/v1/provider-config/providers/kooky?channel=all
   Authorization: Bearer <账号 JWT>
+  tid: <tenantId>
   X-KC-Account: <账号名>
-→ data.quota = { balance, used, total, used_percent, fixed_quota,
-                 quota_type, reset_date, short_term_temp_quota }
+→ quota = { balance, used, total, used_percent, fixed_quota,
+            quota_type, reset_date, short_term_temp_quota }
 ```
 
-本插件的 `usage` 钩子就用它，把 `used_percent` 映射成 `每月额度` 进度条（`$已用 / $总额`，带 `reset_date`）。
-
-⚠️ 但**当前读不到**：这个接口属于 `/kooky-api` 面，与换取令牌那一步一样回 `401 Token tid required`。此时额度卡显示的是这条原因，而不是空白。等桌面端重新登录、该面恢复后即自动显示。
-
-> 本轮按你的要求**没有**做模型连通性测试（本月额度已用尽）。
+本插件的 `usage` 钩子把它映射成 `每月额度` 进度条（`$已用 / $总额`，带 `reset_date`）。免费账号的 `total` 为 0，此时不画进度条——这是免费计划的真实状态，不是读不到。
 
 ## 安装
 
 ```bash
 magpie plugin add /path/to/ai-tool-plugins/magpie/magpie-wingwork-connect
 magpie plugin login wingwork           # 只有一个方式：用桌面端的登录态
-magpie plugin                          # wingwork (WingWork, N models)  signed in as <账号>
-magpie provider test wingwork          # 每个 API 发一个很小的请求
+magpie plugin                          # wingwork (WingWork, 9 models)  signed in as <账号>
+magpie provider test wingwork deepseek-v41-flash   # 免费 DeepSeek
+magpie provider test wingwork spark-x2.6        # 免费 Spark
 ```
+
+`magpie provider test wingwork`（不指定模型）会把名册里每个模型都打一遍；额度为 $0 时付费模型会如实在该行报 `403 用户额度不足`，这不影响两个免费模型。
 
 ## 环境变量（可选）
 
@@ -86,13 +78,15 @@ magpie provider test wingwork          # 每个 API 发一个很小的请求
 
 ## 模型与思考协议
 
-模型列表来自账号自己的名册（不是硬编码），只有拉取失败时才回退到代码内的静态兜底列表。思考协议按后端分两套线格式，插件在 loader 里按家族改写请求：
+模型列表来自账号自己的 `provider-config` 名册（不是硬编码），只有拉取失败时才回退到代码内的静态兜底列表。思考协议按后端分两套线格式，插件在 loader 里按家族改写请求：
 
 | 模型 | 思考协议 | 可选 effort |
 | --- | --- | --- |
-| `wingwork/snt-5.5`、`os-5.5`、`os-5`、`os-4.8` | 自适应（`thinking.type: "adaptive"` + `output_config.effort`） | low / medium / high / xhigh / max |
-| `wingwork/snt-4.6` | 自适应 | low / medium / high |
-| 其余（DeepSeek / Grok / Qwen / Kimi） | 传统 budget（`thinking.type: "enabled"` + `budget_tokens`） | 由 magpie 侧统一映射 |
+| `wingwork/claude-sonnet-5-5`、`claude-opus-5`、`claude-opus-5-5` | 自适应（`thinking.type: "adaptive"` + `output_config.effort`） | low / medium / high / xhigh / max |
+| `wingwork/snt-4.6`（`cli/config` 回退名册） | 自适应 | low / medium / high |
+| `wingwork/spark-x2.6` | 传统 budget（`thinking.type: "enabled"` + `budget_tokens`；自适应也收） | 由 magpie 侧统一映射 |
+| `wingwork/deepseek-v41-flash` | 不开推理（`supports_thinking: false`） | 无 |
+| 其余（付费 DeepSeek / Qwen / Kimi） | 传统 budget | 由 magpie 侧统一映射 |
 
 > 经典 budget 形式只有 token 预算、没有档位，而自适应面没有预算字段；插件把预算分段映射到该模型接受的档位（≤2048 → low，≤8192 → medium，≤16384 → high，≤32768 → xhigh，更高 → max）。
 
@@ -108,7 +102,8 @@ m() { env HOME=$sb XDG_CONFIG_HOME=$sb/.config XDG_CACHE_HOME=$sb/.cache MAGPIE_
 m plugin add /path/to/ai-tool-plugins/magpie/magpie-wingwork-connect </dev/null
 m plugin
 m plugin login wingwork
-m provider test wingwork
+m provider test wingwork deepseek-v41-flash
+m provider test wingwork spark-x2.6
 ```
 
 ## 与 omp 插件的关系
