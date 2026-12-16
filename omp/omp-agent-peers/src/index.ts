@@ -1,5 +1,5 @@
 /**
- * omp-agent-peers — native tools over the `agents` CLI in D:/Projects/agent-peers.
+ * omp-agent-peers — native tools over the `agent-peers` CLI in D:/Projects/agent-peers.
  *
  * The CLI owns the durable state (peer registry, mailbox files, audit log) and
  * drives Kero panes; this extension only exposes it as tools so an omp session
@@ -16,7 +16,7 @@ import { join } from "node:path"
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent"
 
 /** Where the CLI lives on this machine unless AGENTS_BIN says otherwise. */
-const DEFAULT_BIN = "D:/Projects/agent-peers/bin/agents"
+const DEFAULT_BIN = "D:/Projects/agent-peers/bin/agent-peers"
 
 type Run = { code: number; stdout: string; stderr: string; killed?: boolean }
 
@@ -43,9 +43,11 @@ function resolveCli(): string {
 	const fromEnv = process.env.AGENTS_BIN
 	if (fromEnv) return fromEnv
 	if (existsSync(DEFAULT_BIN)) return DEFAULT_BIN
-	const inHome = join(homedir(), "agent-peers", "bin", "agents")
+	const legacy = "D:/Projects/agent-peers/bin/agents"
+	if (existsSync(legacy)) return legacy
+	const inHome = join(homedir(), "agent-peers", "bin", "agent-peers")
 	if (existsSync(inHome)) return inHome
-	return "agents"
+	return "agent-peers"
 }
 
 export default function agentPeers(pi: ExtensionAPI) {
