@@ -257,6 +257,68 @@ export default function agentPeers(pi: ExtensionAPI) {
 	})
 
 	pi.registerTool({
+		name: "peers_task",
+		label: "Peers: task",
+		description:
+			"Shared task board with compare-and-set revisions, blockedBy dependencies and advisory write scopes (borrowed from dsh's agent-team). action=create|list|get|claim|release|complete|reopen|edit|set-deps|reassign|delete; pass rev (current revision) for every transition. Task changes never wake a peer — send a message for that.",
+		parameters: z.object({
+			action: z.enum([
+				"create",
+				"list",
+				"get",
+				"claim",
+				"release",
+				"complete",
+				"reopen",
+				"edit",
+				"set-deps",
+				"reassign",
+				"delete",
+			]),
+			task_id: z.string().optional(),
+			rev: z.number().optional(),
+			subject: z.string().optional(),
+			text: z.string().optional(),
+			blocked_by: z.string().optional(),
+			scopes: z.string().optional(),
+			owner: z.string().optional(),
+			status: z.string().optional(),
+			ready: z.boolean().optional(),
+			mine: z.boolean().optional(),
+		}),
+		async execute(_id, params, signal) {
+			const args = ["task", params.action]
+			if (params.task_id) args.push(params.task_id)
+			if (params.action === "create") {
+				args.push("--subject", params.subject ?? "")
+				if (params.text) args.push("--desc", params.text)
+				if (params.blocked_by) args.push("--blocked-by", params.blocked_by)
+				if (params.scopes) args.push("--scopes", params.scopes)
+			} else if (params.action === "list") {
+				if (params.status) args.push("--status", params.status)
+				if (params.ready) args.push("--ready")
+				if (params.mine) args.push("--mine")
+			} else if (params.action !== "get") {
+				if (params.rev === undefined) {
+					return {
+						content: [
+							{ type: "text" as const, text: "peers_task: rev is required for transitions" },
+						],
+						details: { exit_code: 13 },
+					}
+				}
+				args.push("--rev", String(params.rev))
+				if (params.subject) args.push("--subject", params.subject)
+				if (params.text) args.push("--desc", params.text)
+				if (params.scopes !== undefined) args.push("--scopes", params.scopes)
+				if (params.blocked_by !== undefined) args.push("--blocked-by", params.blocked_by)
+				if (params.owner !== undefined) args.push("--owner", params.owner)
+			}
+			return out(await run(args, signal), "task produced no output")
+		},
+	})
+
+	pi.registerTool({
 		name: "peers_doctor",
 		label: "Peers: doctor",
 		description:

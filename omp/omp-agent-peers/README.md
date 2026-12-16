@@ -29,6 +29,7 @@ pane / git worktree 隔离，全部以原生工具形式暴露（不需要先读
 | `peers_spawn` | 起一个 peer（可选 `worktree` 独立分支 / `session` 独立会话），`task` 作为邮件投递 |
 | `peers_close` | 关 pane 并注销（非 spawn 的 external peer 拒绝，需 `--force`）；`purge=true` 另删 worktree 与分支 |
 | `peers_doctor` | 自检 kero/CLI/注册表行/安装状态 |
+| `peers_task` | 共享任务板：create/list/get/claim/release/complete/reopen/edit/set-deps/reassign/delete，用 `rev` 做 CAS；依赖 DAG、写范围仅警告 |
 
 ## 安装
 
